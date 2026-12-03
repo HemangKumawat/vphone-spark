@@ -14,6 +14,10 @@
 set -Eeuo pipefail
 # shellcheck disable=SC1091  # this checkout's own lib/common.sh, resolved at run time
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/common.sh"
+# shellcheck disable=SC1091
+source "$VSETUP_ROOT/lib/swift.sh"
+# shellcheck disable=SC1091
+source "$VSETUP_ROOT/lib/packages.sh"
 
 VSETUP_ASSUME_YES=${VSETUP_ASSUME_YES:-0}
 VSETUP_PHASE=all
@@ -30,95 +34,193 @@ done
 do_phase() { [ "$VSETUP_PHASE" = "$1" ] || [ "$VSETUP_PHASE" = all ]; }
 
 # ---------------------------------------------------------------- 1. deps ---
+# The headers package for the running kernel (linux, linux-lts, linux-zen, a
+# custom kernel's own -headers package...), for linux-apfs-rw.
+arch_kernel_headers() {
+  local base; base=/usr/lib/modules/$(uname -r)/pkgbase
+  if [ -r "$base" ]; then echo "$(cat "$base")-headers"; else echo linux-headers; fi
+}
+# lzfse (QEMU's --enable-lzfse, and the Swift build) is only in the AUR, and it
+# ships just a static liblzfse.a. Arch's makepkg.conf turns on LTO, which fills
+# that archive with GCC's intermediate code instead of machine code: GCC links
+# it, but the Swift toolchain's linker (lld/gold) cannot, so vphone-cli fails
+# with undefined lzfse_encode_buffer. Build it here with LTO off (an AUR helper
+# would use the LTO default), and rebuild an installed copy that has LTO in it.
+lzfse_has_lto() { objdump -h /usr/lib/liblzfse.a 2>/dev/null | grep '\.gnu\.lto_' >/dev/null; }
+arch_install_lzfse() {
+  if pacman -Q lzfse >/dev/null 2>&1 && ! lzfse_has_lto; then return 0; fi
+  if pacman -Q lzfse >/dev/null 2>&1; then
+    log " Rebuilding lzfse without LTO (the installed liblzfse.a has GCC LTO code)"
+  else
+    log " Building lzfse from the AUR, without LTO"
+  fi
+  local d; d=$(mktemp -d)
+  git clone --depth 1 https://aur.archlinux.org/lzfse.git "$d/lzfse"
+  printf "\n# vphone-linux: plain machine code in liblzfse.a, for the Swift toolchain's linker\noptions+=('!lto')\n" \
+    >> "$d/lzfse/PKGBUILD"
+  ( cd "$d/lzfse" && makepkg -sif --noconfirm )
+  rm -rf "$d"
+  ! lzfse_has_lto || die "liblzfse.a still has LTO code; rebuild the lzfse package with options=('!lto')"
+}
+
 pkg_feeds() {
-  local distro; distro=${1%%:*}
-  log " Installing splash-screen packages for $distro"
-  case $distro in
+  local family; family=$(distro_family)
+  log " Installing system packages for $family ($(detect_distro))"
+  case $family in
     fedora)
-      sudo dnf install -y git gcc gcc-c++ clang lld binutils make cmake ninja-build meson \
-        python3 python3-pillow glib2-devel pixman-devel lzfse-devel libslirp-devel \
-        libssh-devel libzstd-devel nettle-devel gnutls-devel gtk3-devel \
-        sdl2-compat-devel bzip2-devel libX11-devel wayland-devel libxkbcommon-devel \
-        vulkan-loader vulkan-loader-devel vulkan-tools \
-        socat gdb perf \
-        usbip fuse-sshfs fuse3 7zip kernel-devel \
-        libusb1-devel libplist-devel libimobiledevice-glue-devel openssl-devel libcurl-devel ;;
-    ubuntu|debian|linuxmint)
+      sudo dnf install -y "${FEDORA_PKGS[@]}" ;;
+    debian)
       sudo apt-get update
-      sudo apt-get install -y git gcc g++ clang lld binutils make cmake ninja-build meson \
-        python3 python3-pil python3-setuptools python3-venv pkg-config \
-        libglib2.0-dev libpixman-1-dev liblzfse-dev libslirp-dev libssh-dev \
-        libzstd-dev nettle-dev libgnutls28-dev libgtk-3-dev libsdl2-dev \
-        libbz2-dev libx11-dev libxkbcommon-dev libwayland-dev wayland-protocols \
-        libvulkan-dev mesa-vulkan-drivers vulkan-tools \
-        socat gdb linux-tools-common "linux-tools-$(uname -r)" \
-        sshfs fuse3 p7zip-full "linux-headers-$(uname -r)" \
-        autoconf automake libtool \
-        libusb-1.0-0-dev libplist-dev libssl-dev libcurl4-openssl-dev ;;
-        # Ubuntu ships usbip in linux-tools-<kernel> and has no libimobiledevice-glue-dev
-        # (tools/build-usbmuxd-32k.sh builds it). The -generic metapackages miss the
-        # DGX Spark's -nvidia kernel, so headers and tools follow the running kernel.
-    arch|cachyos|manjaro)
-      sudo pacman -S --needed --noconfirm git gcc clang lld binutils make cmake ninja meson \
-        python python-pillow glib2 pixman lzfse libslirp libssh zstd nettle gnutls gtk3 \
-        sdl2 bzip2 libx11 libxkbcommon wayland vulkan-icd-loader vulkan-tools \
-        socat gdb perf usbip sshfs fuse3 p7zip linux-headers \
-        libusb libplist openssl curl ;;
-    *) die "unsupported distro: $1 — install the packages from docs/SETUP.md §2/§5.1 manually." ;;
+      local install=() extra=() missing=() imd_missing=0 p
+      for p in "${DEBIAN_PKGS[@]}"; do
+        if [ -n "$(apt-cache madison "$p" 2>/dev/null)" ]; then
+          install+=("$p")
+        else
+          case $p in
+            libimobiledevice-glue-dev|libimobiledevice-dev|libusbmuxd-dev|libtatsu-dev)
+              # Ubuntu 24.04 (DGX OS) lacks libimobiledevice-glue/libtatsu and ships an older
+              # libimobiledevice: tools/build-imobiledevice-stack.sh builds them privately.
+              imd_missing=1 ;;
+            *) missing+=("$p") ;;
+          esac
+        fi
+      done
+      [ ${#missing[@]} = 0 ] || die "this release has no ${missing[*]}: install equivalents manually (docs/SETUP.md)."
+      if [ "$imd_missing" = 1 ]; then
+        log " Older Debian/Ubuntu detected: libimobiledevice stack will be built privately into .build/imobiledevice"
+        extra+=(autoconf automake libtool python3-venv)
+      fi
+      # Debian packages usbip; Ubuntu ships it in linux-tools (prefer the running kernel's
+      # package on custom kernels such as DGX Spark's -nvidia kernel).
+      if [ -n "$(apt-cache madison usbip 2>/dev/null)" ]; then
+        extra+=(usbip)
+      elif [ -n "$(apt-cache madison "linux-tools-$(uname -r)" 2>/dev/null)" ]; then
+        extra+=(linux-tools-common "linux-tools-$(uname -r)")
+      else
+        extra+=(linux-tools-generic)
+      fi
+      # WSL: tools/wsl-kernel-tree.sh builds Microsoft's kernel source instead of headers.
+      if is_wsl; then
+        extra+=(gcc-13 cpio dwarves)
+      elif [ -n "$(apt-cache madison "linux-headers-$(uname -r)" 2>/dev/null)" ]; then
+        extra+=("linux-headers-$(uname -r)")
+      else
+        extra+=(linux-headers-generic)
+      fi
+      # Ubuntu 24.04 ships meson 1.3.2; python3-venv lets build_qemu set up meson >= 1.5 privately.
+      if [ -n "$(apt-cache madison python3-venv 2>/dev/null)" ]; then extra+=(python3-venv); fi
+      sudo apt-get install -y "${install[@]}" "${extra[@]}"
+      # Ubuntu's /usr/bin/usbip only runs linux-tools for the running kernel, which is never
+      # installed on WSL or a custom kernel: link the newest one instead.
+      usbip version >/dev/null 2>&1 || {
+        local u; u=$(find /usr/lib/linux-tools -name usbip 2>/dev/null | sort -V | tail -1 || true)
+        if [ -n "$u" ]; then sudo ln -sf "$u" /usr/local/bin/usbip; fi
+      } ;;
+    arch)
+      # No -y here: syncing the database without upgrading is a partial upgrade, which Arch
+      # does not support. A stale database fails the download instead (404 on a mirror):
+      # the system is updated by its owner, not as a side effect of this script.
+      sudo pacman -S --needed --noconfirm "${ARCH_PKGS[@]}" "$(arch_kernel_headers)" ||
+        die "pacman could not install the packages. If it failed to retrieve files (404), the
+     package database is out of date: update the system first ($(is_omarchy && echo 'omarchy update, or ')sudo pacman -Syu),
+     reboot if the kernel was updated (linux-apfs-rw builds against the running kernel), then re-run."
+      arch_install_lzfse ;;
+    *) die "unsupported distro: $(detect_distro) — install the packages from docs/SETUP.md §2 manually." ;;
   esac
 }
 
+# Persistent host settings (docs/SETUP.md §2), each written only when missing: vhost_vsock
+# loaded at boot and usable by the user, and vm.max_map_count high enough for reims-vgpu's
+# guest-memory mappings (Arch already ships 1048576).
+host_settings() {
+  sudo mkdir -p /etc/sysctl.d /etc/modules-load.d /etc/udev/rules.d
+  if [ "$(cat /proc/sys/vm/max_map_count)" -lt 1048576 ]; then
+    log " Setting vm.max_map_count = 1048576 (/etc/sysctl.d/90-vphone.conf)"
+    echo 'vm.max_map_count = 1048576' | sudo tee /etc/sysctl.d/90-vphone.conf >/dev/null
+    sudo sysctl -q --system
+  fi
+  if ! grep -qsx vhost_vsock /etc/modules-load.d/*.conf; then
+    log " Loading vhost_vsock at boot (/etc/modules-load.d/vhost-vsock.conf)"
+    echo vhost_vsock | sudo tee /etc/modules-load.d/vhost-vsock.conf >/dev/null
+  fi
+  if [ ! -f /etc/udev/rules.d/90-vhost-vsock.rules ]; then
+    echo 'KERNEL=="vhost-vsock", MODE="0666"' | sudo tee /etc/udev/rules.d/90-vhost-vsock.rules >/dev/null
+  fi
+  [ -e /dev/vhost-vsock ] || sudo modprobe vhost_vsock || true
+  if [ -e /dev/vhost-vsock ] && ! [ -w /dev/vhost-vsock ]; then sudo chmod 666 /dev/vhost-vsock; fi
+}
+
 do_phase deps && {
+  if is_omarchy; then log " Omarchy $(omarchy-version 2>/dev/null || true) detected (Arch packages, Hyprland window rule)"; fi
   if [ "$(id -u)" = 0 ]; then
+    [ "$(distro_family)" != arch ] || die "run setup.sh as your user (it uses sudo itself); makepkg and swiftly refuse root"
     pkg_feeds
   else
-    confirm "Install the system packages with sudo? (chooser: $(detect_distro))" &&
-      pkg_feeds "$(detect_distro)"
+    confirm "Install the system packages with sudo? ($(detect_distro))" && pkg_feeds
   fi
 
   # rustup (reims-vgpu) — its own pins come from rust-toolchain.toml
+  # shellcheck disable=SC1091  # rustup's env file, outside this checkout
+  if ! have cargo && [ -r "$HOME/.cargo/env" ]; then . "$HOME/.cargo/env"; fi
   if ! have cargo; then
     log " Installing rustup"
     curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
     # shellcheck disable=SC1091  # rustup's env file, outside this checkout
     . "$HOME/.cargo/env"
   fi
+  # Arch's rustup package puts cargo in /usr/bin and writes no ~/.cargo/env, so
+  # `cargo install` binaries (rcodesign) are found only with ~/.cargo/bin on PATH.
+  if [ -d "$HOME/.cargo/bin" ] && [[ ":$PATH:" != *":$HOME/.cargo/bin:"* ]]; then
+    PATH=$HOME/.cargo/bin:$PATH
+  fi
+  # Arch's rustup package also ships the cargo proxy with no toolchain: cargo then fails
+  # ("rustup could not choose a version of cargo to run") until one is the default (#68).
+  if have rustup && ! rustup default >/dev/null 2>&1; then
+    log " Setting the stable Rust toolchain as rustup's default"
+    rustup default stable
+  fi
   if ! have rcodesign; then
     log " Installing rcodesign (apple-codesign)"
     cargo install apple-codesign --locked
   fi
-  # swiftly (Swift for the vphone-cli Linux build)
-  if ! have swift; then
-    log " Installing swiftly + Swift 6.4.1"
-    curl -fO "https://download.swift.org/swiftly/linux/swiftly-$(uname -m).tar.gz"
-    tar -zxf "swiftly-$(uname -m).tar.gz" && rm "swiftly-$(uname -m).tar.gz"
-    ./swiftly install -y 6.4.1  # swiftly 6.4.1; ask: 'swiftly install 6.4.1' if script name changes
-    rm -f ./swiftly
-    # shellcheck disable=SC1091  # swiftly's env file, outside this checkout
-    if [ -r "$HOME/.local/share/swiftly/env.sh" ]; then
-      . "$HOME/.local/share/swiftly/env.sh"
-    else
-      # shellcheck disable=SC1091
-      . "$HOME/.swiftly/env.sh"
+  # Swift for the vphone-cli Linux build: the version in linux-create/.swift-version,
+  # installed with swiftly and called by its full path (setup/lib/swift.sh). On Arch it
+  # uses swiftly's ubi9 build plus ncurses links inside the toolchain.
+  ensure_swift
+  if confirm "Set the vhost_vsock and vm.max_map_count host settings with sudo (only those missing)?"; then
+    host_settings
+  fi
+  [ "$(cat /proc/sys/vm/max_map_count)" -ge 1048576 ] ||
+    warn "vm.max_map_count is $(cat /proc/sys/vm/max_map_count): set 1048576 (docs/SETUP.md §2)"
+  [ -e /dev/vhost-vsock ] || warn "/dev/vhost-vsock missing: boot with VSOCK=uds, or load vhost_vsock"
+  # docs/SETUP.md's vhost-vsock access, applied on WSL: without the udev rule a one-off chmod
+  # is lost at the next udev event on the device and QEMU fails with "Permission denied".
+  if is_wsl && [ ! -e /etc/udev/rules.d/90-vhost-vsock.rules ]; then
+    echo vhost_vsock | sudo tee /etc/modules-load.d/vhost-vsock.conf >/dev/null
+    echo 'KERNEL=="vhost-vsock", MODE="0666"' | sudo tee /etc/udev/rules.d/90-vhost-vsock.rules >/dev/null
+  fi
+  # /dev/vhost-vsock can exist before its module loads (a static node, root:kvm 0660): load the
+  # module so udev creates the real node with the rule's mode.
+  if is_wsl && ! grep -q '^vhost_vsock ' /proc/modules; then
+    if ! { sudo udevadm control --reload && sudo modprobe vhost_vsock && sudo udevadm settle; }; then
+      warn "could not load vhost_vsock"
     fi
   fi
-  # sysctl for reims-vgpu's guest-memory mappings
-  if [ "$(cat /proc/sys/vm/max_map_count)" -lt 1048576 ]; then
-    warn "vm.max_map_count is $(cat /proc/sys/vm/max_map_count); add"
-    warn "  'vm.max_map_count = 1048576' to /etc/sysctl.d/vphone.conf  (sudo)"
+  # WSL: no logind seat, so libirecovery's uaccess rule never opens the guest's DFU/recovery/
+  # restore USB device to the user and recovery-probe times out. Open Apple's 05ac:12xx instead.
+  if is_wsl && [ ! -e /etc/udev/rules.d/70-vphone-apple-usb.rules ]; then
+    if ! { sudo install -m 644 "$VSETUP_ROOT/data/70-vphone-apple-usb.rules" /etc/udev/rules.d/ &&
+           sudo udevadm control --reload; }; then
+      warn "could not install the Apple USB udev rule"
+    fi
   fi
-  # vhost-vsock is the default control channel
-  if ! [ -e /dev/vhost-vsock ] && [ "$(id -u)" = 0 ]; then
-    modprobe vhost_vsock || true
-  fi
-  [ -e /dev/vhost-vsock ] || warn "/dev/vhost-vsock missing: boot with VSOCK=uds, or load vhost_vsock"
 }
 
 # ------------------------------------------------------------- 2. sources ---
 # The setup lives IN the checkout it builds (VSETUP_SRC defaults to it); a
 # --src DIR still points the build at a second checkout.
 do_phase sources && {
-  if [ ! -d "$VSETUP_SRC/.git" ]; then
+  if [ ! -e "$VSETUP_SRC/.git" ]; then
     log " Cloning vphone-linux ($VPHONE_LINUX_BRANCH) into $VSETUP_SRC"
     mkdir -p "$(dirname "$VSETUP_SRC")"
     git clone --branch "$VPHONE_LINUX_BRANCH" \
@@ -142,60 +244,62 @@ build_reims() {
   make -C "$VSETUP_SRC/reims-vgpu"
 }
 build_qemu() {
+  # Always: ninja rebuilds only what changed, so an update of the qemu submodule (or a newer
+  # reims-vgpu library, which QEMU links statically) reaches the binary.
   local pkgcfg="$VSETUP_SRC/reims-vgpu/target/dist-vulkan/lib/pkgconfig"
-  if [ ! -x "$VSETUP_SRC/qemu/build/qemu-system-aarch64" ] ||
-     [ "$VSETUP_SRC/reims-vgpu/target/dist-vulkan/lib/libreims_vgpu.a" -nt \
-       "$VSETUP_SRC/qemu/build/qemu-system-aarch64" ]; then
-    log " Building QEMU (-M vresearch101) against reims-vgpu"
-    mkdir -p "$VSETUP_SRC/qemu/build"
-    # QEMU needs meson >= 1.5 and its configure takes the first meson on PATH; Ubuntu 24.04
-    # ships 1.3.2. Use a private venv's meson then (the system one is left alone).
-    local venv="$VSETUP_SRC/.build/meson-venv"
-    if ! printf '1.5.0\n%s\n' "$(meson --version 2>/dev/null || echo 0)" | sort -V -C; then
-      [ -x "$venv/bin/meson" ] || { python3 -m venv "$venv" && "$venv/bin/pip" install -q 'meson>=1.5'; } ||
-        die "could not set up meson >= 1.5 in $venv (Debian/Ubuntu: install python3-venv)"
-      export PATH="$venv/bin:$PATH"
+  log " Building QEMU (-M vresearch101) against reims-vgpu"
+  mkdir -p "$VSETUP_SRC/qemu/build" "$VSETUP_SRC/.build"
+  # Reconfigure whenever reims_vgpu.h changes (same guard as build.sh).
+  local hdr="$VSETUP_SRC/reims-vgpu/target/dist-vulkan/include/reims_vgpu.h" hdr_sum=""
+  if [ -f "$hdr" ]; then
+    hdr_sum=$(sha256sum "$hdr" | cut -d' ' -f1)
+    if [ -f "$VSETUP_SRC/qemu/build/build.ninja" ] &&
+       [ "$(cat "$VSETUP_SRC/qemu/build/.reims-header-sum" 2>/dev/null || true)" != "$hdr_sum" ]; then
+      log " reims_vgpu.h changed: configuring QEMU afresh"
+      rm -rf -- "$VSETUP_SRC/qemu/build"
+      mkdir -p "$VSETUP_SRC/qemu/build"
     fi
-    # The SEP model (hw/arm/apple-silicon/sep.c) calls nettle directly and QEMU wants >= 3.10;
-    # Ubuntu 24.04 ships 3.9.1. Build 3.10.2 into .build/nettle then, found first by pkg-config
-    # and by the loader (rpath), so QEMU and the system gnutls share that one copy.
-    local ldflags=""
-    if ! pkg-config --atleast-version=3.10 nettle; then
-      local nettle="$VSETUP_SRC/.build/nettle"
-      if ! [ -f "$nettle/lib/pkgconfig/nettle.pc" ]; then
-        log " Building nettle 3.10.2 (the distro's is older than QEMU needs)"
-        curl -fsSL https://ftp.gnu.org/gnu/nettle/nettle-3.10.2.tar.gz | tar -xz -C "$VSETUP_SRC/.build"
-        ( cd "$VSETUP_SRC/.build/nettle-3.10.2" &&
-          ./configure -q --prefix="$nettle" --libdir="$nettle/lib" --disable-documentation &&
-          make -s -j"$(nproc)" && make -s install )
-      fi
-      pkgcfg="$nettle/lib/pkgconfig:$pkgcfg"
-      ldflags="-Wl,-rpath,$nettle/lib"
+  fi
+  # QEMU needs meson >= 1.5 and its configure takes the first meson on PATH; Ubuntu 24.04
+  # ships 1.3.2. Use a private venv's meson then (the system one is left alone).
+  local venv="$VSETUP_SRC/.build/meson-venv"
+  if ! printf '1.5.0\n%s\n' "$(meson --version 2>/dev/null || echo 0)" | sort -V -C; then
+    [ -x "$venv/bin/meson" ] || { python3 -m venv "$venv" && "$venv/bin/pip" install -q 'meson>=1.5'; } ||
+      die "could not set up meson >= 1.5 in $venv (Debian/Ubuntu: install python3-venv)"
+    export PATH="$venv/bin:$PATH"
+  fi
+  # The SEP model (hw/arm/apple-silicon/sep.c) calls nettle directly and QEMU wants >= 3.10;
+  # Ubuntu 24.04 ships 3.9.1. Build 3.10.2 into .build/nettle then, found first by pkg-config
+  # and by the loader (rpath), so QEMU and the system gnutls share that one copy.
+  local ldflags=""
+  if ! pkg-config --atleast-version=3.10 nettle; then
+    local nettle="$VSETUP_SRC/.build/nettle"
+    if ! [ -f "$nettle/lib/pkgconfig/nettle.pc" ]; then
+      log " Building nettle 3.10.2 (the distro's is older than QEMU needs)"
+      curl -fsSL https://ftp.gnu.org/gnu/nettle/nettle-3.10.2.tar.gz | tar -xz -C "$VSETUP_SRC/.build"
+      ( cd "$VSETUP_SRC/.build/nettle-3.10.2" &&
+        ./configure -q --prefix="$nettle" --libdir="$nettle/lib" --disable-documentation &&
+        make -s -j"$(nproc)" && make -s install )
     fi
-    ( export PKG_CONFIG_PATH=$pkgcfg
-      cd "$VSETUP_SRC/qemu/build"
-      [ -f config.status ] || ../configure --target-list=aarch64-softmmu --enable-pvg \
+    pkgcfg="$nettle/lib/pkgconfig:$pkgcfg"
+    ldflags="-Wl,-rpath,$nettle/lib"
+  fi
+  ( export PKG_CONFIG_PATH=$pkgcfg
+    cd "$VSETUP_SRC/qemu/build"
+    if [ ! -f config.status ]; then
+      ../configure --target-list=aarch64-softmmu --enable-pvg \
         --enable-lzfse --enable-slirp --enable-libssh --enable-zstd --enable-nettle \
         --enable-gnutls --enable-gtk --enable-sdl --disable-werror --disable-qom-cast-debug \
         ${ldflags:+--extra-ldflags="$ldflags"}
-      ninja qemu-system-aarch64 )
-  fi
+      [ -z "$hdr_sum" ] || echo "$hdr_sum" > .reims-header-sum
+    fi
+    ninja qemu-system-aarch64 )
 }
 build_creator() {
-  log " Building vphone-cli's firmware tooling for Linux (vphone-cli $VPHONE_CLI_PUBLIC)"
-  local src="$VSETUP_SRC/cpu-tree/vphone-cli-$VPHONE_CLI_PUBLIC"
-  mkdir -p "$(dirname "$src")"
-  if [ ! -d "$src/.git" ]; then
-    git clone --depth 1 --branch "$VPHONE_CLI_PUBLIC" "$VPHONE_CLI_REPO" "$src"
-  fi
-  # The restore engine links the libimobiledevice stack; on distros without a new enough one
-  # (Ubuntu 24.04) build it privately and point the C targets and the linker at it.
-  local imd flags=()
-  imd=$("$VSETUP_SRC/tools/build-imobiledevice-stack.sh")
-  [ -z "$imd" ] || flags=(-Xcc "-I$imd/include" -Xlinker "-L$imd/lib" -Xlinker -rpath -Xlinker "$imd/lib")
-  ( cd "$VSETUP_SRC/linux-create"
-    VPHONE_CLI="$src" ./sync-sources.sh
-    swift build --build-system swiftbuild --scratch-path .build/out "${flags[@]}" )
+  local src=${VPHONE_CLI:-$VSETUP_SRC/cpu-tree/vphone-cli-$VPHONE_CLI_VERSION}
+  log " Building vphone-cli's firmware tooling for Linux from $src"
+  ensure_vphone_cli_source "$src"
+  VPHONE_CLI="$src" "$VSETUP_SRC/linux-create/build.sh"
 }
 build_usbmuxd() { "$VSETUP_SRC/tools/build-usbmuxd-32k.sh"; }
 # linux-apfs-rw with the iOS 27 volume features accepted (patches/linux-apfs-rw-ios27.patch):
@@ -204,7 +308,7 @@ build_usbmuxd() { "$VSETUP_SRC/tools/build-usbmuxd-32k.sh"; }
 APFS_RW_COMMIT=03187127cd2e62cf78321cdb942eb3a7b17981f9
 build_apfs() {
   local dir="$VSETUP_SRC/.build/linux-apfs-rw"
-  if [ ! -d "$dir/.git" ]; then
+  if [ ! -e "$dir/.git" ]; then
     log " Fetching linux-apfs-rw"
     git clone https://github.com/linux-apfs/linux-apfs-rw.git "$dir"
   fi
@@ -216,36 +320,97 @@ build_apfs() {
     make -C "$dir" clean
   fi
   log " Building linux-apfs-rw for kernel $(uname -r)"
-  make -C "$dir"
+  if is_wsl && [ ! -e "/lib/modules/$(uname -r)/build" ]; then
+    # WSL: no headers package for Microsoft's kernel; build against its source tree
+    make -C "$dir" CC="${WSL_KERNEL_CC:-gcc-13}" KERNEL_DIR="$("$VSETUP_SRC/tools/wsl-kernel-tree.sh")"
+  else
+    make -C "$dir"
+  fi
 }
 
+# An lzfse built with Arch's default LTO cannot be linked by Swift: rebuild it first
+# (needs sudo), so `./setup.sh build` alone is enough after pulling this fix.
+if do_phase build && [ "$(distro_family)" = arch ] && lzfse_has_lto; then
+  arch_install_lzfse
+fi
 do_phase build && for step in reims qemu creator usbmuxd apfs; do
-  "build_$step"
+  # The C/Rust builds use the system clang/lld, never the Swift toolchain's copies.
+  PATH=$(path_without_swiftly) "build_$step"
 done
 
 # ------------------------------------------------------------- 4. release ---
+release_file_present() { [ -f "$1" ] && [ -s "$1" ]; }
+
+release_bundle_check() {
+  local resources="$1/Contents/Resources"
+  if ! release_file_present "$resources/OpenAVB/OpenAVB.bin" &&
+     ! release_file_present "$resources/OpenAVB.bin"; then
+    echo "incomplete VPhone.bundle: missing OpenAVB ROM under $resources" >&2
+    return 1
+  fi
+  if ! release_file_present "$resources/OpenSEP/OpenSEP.bin" &&
+     ! release_file_present "$resources/OpenSEP.bin"; then
+    echo "incomplete VPhone.bundle: missing OpenSEP ROM under $resources" >&2
+    return 1
+  fi
+  if ! release_file_present "$resources/guest-resources/vphoned"; then
+    echo "incomplete VPhone.bundle: missing guest-resources/vphoned under $resources" >&2
+    return 1
+  fi
+  if ! release_file_present "$resources/guest-resources/vphoned.plist"; then
+    echo "incomplete VPhone.bundle: missing guest-resources/vphoned.plist under $resources" >&2
+    return 1
+  fi
+}
+
 do_phase release && {
   rel="$VSETUP_RELEASE/app"
+  mkdir -p "$rel"
   log " Setting up the vphone-cli $VPHONE_CLI_PUBLIC release bundle (ROMs + guest resources)"
   zip="$VSETUP_RELEASE/VPhone-$VPHONE_CLI_PUBLIC.zip"
-  if [ ! -d "$rel/VPhone.bundle/Contents/Resources/OpenAVB" ]; then
+  target="$rel/VPhone.bundle"
+  if ! release_bundle_check "$target" >/dev/null 2>&1; then
     mkdir -p "$VSETUP_RELEASE"
     [ -f "$zip" ] || curl -L --retry 3 -o "$zip" \
       "https://github.com/Lakr233/vphone-cli/releases/download/$VPHONE_CLI_PUBLIC/VPhone-$VPHONE_CLI_PUBLIC.zip"
-    [ -d "$rel/VPhone.bundle" ] || unzip -q -n "$zip" -d "$rel"
-    # The bundle can land at any nesting depth (2.12: app/VPhone.bundle;
-    # 2.13's zip itself starts with an app/ folder: app/app/VPhone.bundle).
-    # Find it wherever it is and normalize to $rel/VPhone.bundle.
-    bundle=$(find "$rel" -type d -name VPhone.bundle -print -quit)
-    if [ -n "$bundle" ] && [ "$bundle" != "$rel/VPhone.bundle" ]; then
-      log " Normalizing bundle path: $bundle -> $rel/VPhone.bundle"
-      rm -rf "$rel/VPhone.bundle" 2>/dev/null
-      mv "$bundle" "$rel/VPhone.bundle"
+    stage=$(mktemp -d "$rel/.VPhone.bundle.stage.XXXXXXXX")
+    unzip -q -n "$zip" -d "$stage" || die "could not extract $zip to $stage"
+
+    # Release zips have used more than one nesting depth (for example,
+    # app/VPhone.bundle and app/app/VPhone.bundle). Extract to a fresh
+    # directory, then normalize and validate before touching the current bundle.
+    bundle=$(find "$stage" -type d -name VPhone.bundle -print -quit)
+    [ -n "$bundle" ] || die "VPhone.bundle not found in $zip; extracted files are preserved at $stage"
+    if [ "$bundle" != "$stage/VPhone.bundle" ]; then
+      mv "$bundle" "$stage/VPhone.bundle" || die "could not normalize VPhone.bundle in $stage"
+      bundle="$stage/VPhone.bundle"
     fi
+
+    release_bundle_check "$bundle" ||
+      die "release bundle is incomplete; extracted files are preserved at $stage"
+
+    backup=
+    if [ -e "$target" ] || [ -L "$target" ]; then
+      stamp=$(date +%Y%m%d%H%M%S)
+      backup="$rel/VPhone.bundle.incomplete.$stamp.$$"
+      suffix=0
+      while [ -e "$backup" ] || [ -L "$backup" ]; do
+        suffix=$((suffix + 1))
+        backup="$rel/VPhone.bundle.incomplete.$stamp.$$.$suffix"
+      done
+      mv "$target" "$backup" || die "could not preserve the incomplete bundle at $backup"
+      log " Preserved incomplete bundle for inspection: $backup"
+    fi
+    if ! mv "$bundle" "$target"; then
+      if [ -n "$backup" ] && [ ! -e "$target" ] && [ ! -L "$target" ]; then
+        mv "$backup" "$target" || warn "the previous bundle remains at $backup"
+      fi
+      die "could not promote the validated bundle from $stage"
+    fi
+    rm -rf "$stage"
   fi
-  [ -d "$rel/VPhone.bundle/Contents/Resources/OpenAVB" ] ||
-    die "VPhone.bundle not found, or missing ROMs in $rel — check the download and re-run './setup.sh release'"
-  r="$rel/VPhone.bundle/Contents/Resources"
+  release_bundle_check "$target" || die "VPhone release bundle is incomplete at $target"
+  r="$target/Contents/Resources"
   ( cd "$VSETUP_SRC"
     ln -sfn "$r/guest-resources" guest-resources
     mkdir -p OpenAVB OpenSEP
@@ -253,14 +418,13 @@ do_phase release && {
     cp "$r/OpenSEP/OpenSEP.bin" OpenSEP/OpenSEP.bin 2>/dev/null || cp "$r/OpenSEP.bin" OpenSEP/OpenSEP.bin )
 }
 
-# ---- GPU driver: needs a temporary stock cloudOS restore; interactive. ----
-if [ "$VSETUP_PHASE" = all ] || [ "$VSETUP_PHASE" = release ]; then
-  [ -d "$VSETUP_RELEASE/AppleParavirtGPUMetalIOGPUFamily.bundle" ] || {
-    log "The paravirt GPU driver bundle is not extracted yet."
-    log "Run tools/gpu-driver-from-cloudos.sh (restores a stock cloudOS into a scratch"
-    log "bundle once, then extracts it). Headless and safe; ~1 h. Or skip it: a VM works"
-    log "headless without it, but no graphics. Run:  sudo $VSETUP_SRC/tools/gpu-driver-from-cloudos.sh"
-  }
+# The GPU driver needs a stock cloudOS restore (~20-30 min); create-vm.sh does it in its
+# gpu-driver step, once, after downloading the cloudOS IPSW.
+# Omarchy / Hyprland: float the iPhone window at its own shape instead of tiling it.
+if do_phase deps && [ -f "${XDG_CONFIG_HOME:-$HOME/.config}/hypr/hyprland.lua" ] &&
+   [ ! -f "${XDG_CONFIG_HOME:-$HOME/.config}/hypr/vphone-linux.lua" ] &&
+   confirm "Hyprland$(is_omarchy && echo ' (Omarchy)') found: add a window rule so the iPhone window floats phone-shaped?"; then
+  echo y | "$VSETUP_SRC/tools/omarchy-window.sh" || warn "the window rule was not installed: run tools/omarchy-window.sh"
 fi
 
 log "Setup complete: binaries under $VSETUP_SRC, ROMs under $VSETUP_RELEASE."

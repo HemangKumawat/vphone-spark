@@ -1,8 +1,8 @@
 # vphone-spark
 
-A port of [YahiaAngelo/vphone-linux](https://github.com/YahiaAngelo/vphone-linux) (based on commit
-`3678abe`, git remote `upstream`) to the **NVIDIA DGX Spark** (GB10, Linux aarch64), for running many
-virtual iPhones on one host, each with its own persistent data.
+A port of [YahiaAngelo/vphone-linux](https://github.com/YahiaAngelo/vphone-linux) (synced with
+`v0.6`, commit `5c4e0ec`, git remote `upstream`) to the **NVIDIA DGX Spark** (GB10, Linux aarch64),
+for running many virtual iPhones on one host, each with its own persistent data.
 
 > **App Store limit: no App Store, no Apple ID.** These are research VMs (Apple's `vresearch101`
 > platform). Signing in to the App Store or an Apple ID fails (vphone-cli issues
@@ -13,32 +13,38 @@ virtual iPhones on one host, each with its own persistent data.
 > Instagram and other App Store apps cannot be installed. Only apps you build yourself (for example
 > with [xtool](https://github.com/xtool-org/xtool)) and sideload with `tools/install-ipa.py` run.
 >
-> **Spark status: untested on Spark.** Nothing in this repository has been built or booted on a DGX
-> Spark yet. Written and tested on an x86-64 Linux host: the aarch64 host glue, one read-only golden
-> with per-phone reflink copies and identities ([docs/DENSITY.md](docs/DENSITY.md)), and the Rust
-> fleet manager and API proxy in `fleet/` (`cargo test` against a fake QEMU and fake guests). To
-> bring it up on a Spark: [docs/DGX-SPARK.md](docs/DGX-SPARK.md) (host setup),
-> [docs/SPARK-BOOT-CHECKLIST.md](docs/SPARK-BOOT-CHECKLIST.md) (the steps, in order) and
+> **Spark status: brought up on a real DGX Spark** (GB10, Ubuntu 24.04.4, kernel
+> `6.17.0-1014-nvidia`, PR [#2](https://github.com/HemangKumawat/vphone-spark/pull/2) by
+> [@frank10008](https://github.com/frank10008)). iOS 26.6.2 (iPhone 16 Pro) boots to the home screen
+> (~3 min unlock), 14 reflink phones created from one golden on btrfs (~40–50 MB exclusive each) all
+> booted healthy, and `vphone-fleet serve` parked and woke phones through the API (~14 s wake).
+> Guides: [docs/DGX-SPARK.md](docs/DGX-SPARK.md) (host setup),
+> [docs/SPARK-BOOT-CHECKLIST.md](docs/SPARK-BOOT-CHECKLIST.md) (checklist),
+> [docs/DENSITY.md](docs/DENSITY.md) (fleet layout, parking, tiered zswap/NVMe reclaim) and
 > [docs/AGENT-BRINGUP.md](docs/AGENT-BRINGUP.md) (diagnosis, contributing, reporting).
-> `tools/density-bench.sh` measures what each phone costs.
 >
-> **How many phones per Spark (estimate, untested on Spark).** Inferred from upstream's x86_64
-> measurements: the guest runs under TCG emulation, so the 20 CPU cores are the limit. Expect about 8
-> phones idling with one light app each, or about 4-6 in active use. The 128 GB of memory alone
-> would allow about 20 (about 6 GB per phone); parking idle phones may get closer to that.
+> **How many phones per Spark.** Measured on v0.1 TCG: ~3.4–3.5 cores per idle phone (`max_awake = 5`
+> active on the 20-core GB10; 14 phones total with parking using ~87 GB RSS without zswap reclaim).
+> Merging upstream v0.2–v0.6 brings major TCG wins (RAS, IBC, inline `DC ZVA`, per-ASID jump cache,
+> barrier TLB flush, wallpaper HDR tile-shader fix, `--trim` 137-daemon profile, Safari JIT fix) and
+> `vphone-fleet` adds tiered zswap → NVMe writeback (`deep_park_secs`), PPM→host-PNG screendumps,
+> per-phone `gfx-res` touch scaling, and lock-free QMP; re-measure with `tools/density-bench.sh`.
+> For experimental native KVM (`ACCEL=kvm`) on 4 KiB-page Spark kernels, see the `kvm-spark` branch.
 
 ## Credits
 
 - [Lakr233/vphone-cli](https://github.com/Lakr233/vphone-cli) (MIT): the original virtual iPhone on
   Apple silicon Macs, its firmware tooling, CFW and the vphoned guest daemon.
 - [YahiaAngelo/vphone-linux](https://github.com/YahiaAngelo/vphone-linux) (MIT): the Linux port this
-  repository is based on, at commit `3678abe`, with its history kept.
+  repository tracks (merged through `v0.6`, commit `5c4e0ec`), with its history kept.
 - [YahiaAngelo/qemu-vphone](https://github.com/YahiaAngelo/qemu-vphone), built on
   [ChefKissInc/Inferno](https://github.com/ChefKissInc/Inferno) (formerly QEMUAppleSilicon): the
   emulator.
 - steelbrain's [reims-vgpu](https://github.com/steelbrain/reims-vgpu) and
   [metal2vulkan](https://github.com/steelbrain/metal2vulkan) (GPL-2.0-or-later or LGPL-3.0-or-later):
   the GPU path.
+- [@frank10008](https://github.com/frank10008): first DGX Spark bring-up, 14 Spark fixes and 14-phone
+  validation ([PR #2](https://github.com/HemangKumawat/vphone-spark/pull/2)).
 - Apple's [Private Cloud Compute research environment](https://github.com/apple/security-pcc): the
   `vresearch101` VM platform.
 
@@ -47,9 +53,23 @@ Upstream's full credits are [below](#credits-upstream); licences in
 
 ## Upstream: vphone-linux
 
-*From here on this is upstream's README, describing an x86_64 host; this port added its docs to the tables and corrected the submodule branch names.*
+*From here on this is upstream's README (`v0.6`); this port adds `fleet/`, `config/` and the DGX Spark docs/guides above.*
 
-Run [vphone-cli](https://github.com/Lakr233/vphone-cli)'s virtual iPhone on a **Linux x86_64 host**.
+<div align="center">
+
+### vphone-linux
+
+**Run a virtual iPhone on Linux — no Mac required.**
+
+[![CI validation](https://github.com/YahiaAngelo/vphone-linux/actions/workflows/validate.yml/badge.svg?branch=main)](https://github.com/YahiaAngelo/vphone-linux/actions/workflows/validate.yml)
+[![Follow @YahiaDev on X](https://img.shields.io/badge/Follow-%40YahiaDev-000000?logo=x&logoColor=white)](https://x.com/YahiaDev)
+[![GitHub stars](https://img.shields.io/github/stars/YahiaAngelo/vphone-linux?style=flat&logo=github)](https://github.com/YahiaAngelo/vphone-linux/stargazers)
+
+[Quick start](#quick-start) · [Documentation](#documentation) · [What works](#status) · [Known limits](#known-limits)
+
+</div>
+
+Run [vphone-cli](https://github.com/Lakr233/vphone-cli)'s virtual iPhone on a **Linux x86_64 host**, on an **Apple Silicon Mac running Linux** with KVM ([docs/KVM.md](docs/KVM.md)), or on Windows 11 under WSL2 ([docs/WSL.md](docs/WSL.md)).
 
 <p align="center">
   <img src="docs/screenshots/lock-screen.png" width="200" alt="Lock screen">
@@ -66,7 +86,7 @@ Linux with no Mac at all** (see [docs/CREATE-ON-LINUX.md](docs/CREATE-ON-LINUX.m
 
 - **QEMU** (a fork of [ChefKissInc/QEMUAppleSilicon](https://github.com/ChefKissInc/QEMUAppleSilicon)) gains a
   `-M vresearch101` machine and an `apple-gxf` CPU (GXF/SPRR for SPTM and TXM). It runs the guest
-  under TCG with 8 vCPUs and models the SEP coprocessor, the GIC wiring, a USB touchscreen, vsock and
+  under TCG with 8 vCPUs (or natively under KVM on Apple Silicon) and models the SEP coprocessor, the GIC wiring, a USB touchscreen, vsock and
   the paravirtual GPU's MMIO device.
 - **[reims-vgpu](https://github.com/steelbrain/reims-vgpu)** implements Apple's ParavirtualizedGraphics
   protocol on the host. It is statically linked into QEMU.
@@ -76,12 +96,28 @@ Linux with no Mac at all** (see [docs/CREATE-ON-LINUX.md](docs/CREATE-ON-LINUX.m
 This repository is the glue: the launcher (`run-vphone.sh`), the test and profiling tools (`tools/`),
 the Linux build of vphone-cli's firmware tooling (`linux-create/`) and the documentation. The three forks are git submodules (see [Repository layout](#repository-layout)).
 
-Development updates: [@YahiaDev on X](https://x.com/YahiaDev).
-
 ## Status
 
 So far tested on one PC: Fedora 44, Intel i7-14700K, 62 GB RAM, NVIDIA RTX 4080 SUPER (driver
 615.71.09).
+
+**Apple Silicon (KVM):** tested on one M1 Pro MacBook Pro (16 GB RAM) running Omarchy-M, with a
+patched kernel (`linux-aurora-kvm`). The VM boots to the home screen in about a minute, and apps,
+Safari and its JIT run. It was tested with a VM created on a Mac
+([docs/CREATE-ON-MAC.md](docs/CREATE-ON-MAC.md)); creating one on an Apple Silicon Linux host is
+untested. Setup and known issues: [docs/KVM.md](docs/KVM.md).
+
+Linux distributions `setup/setup.sh` supports, and how far each was tested:
+
+| Distribution | Tested |
+|---|---|
+| Fedora 43/44 | end to end (the home screen) on the PC above; setup + vphone-cli build in a clean Fedora 44 container |
+| Arch Linux, Omarchy | setup, the whole build, and a VM created through the CFW install (Omarchy 4.0.4 in a VM); `tools/omarchy-window.sh` floats the iPhone window under Hyprland |
+| Debian 13, Ubuntu 25.04+ | setup + vphone-cli build in clean Debian 13 and Ubuntu 26.04 containers |
+| Windows 11 (WSL2, Ubuntu) | the iPhone boots, rendered on lavapipe ([docs/WSL.md](docs/WSL.md)) |
+
+Every list of packages is checked against Fedora 43/44, Debian 13, Ubuntu 25.10/26.04 and Arch by
+CI. Ubuntu 24.04 is too old (no libimobiledevice-glue or libtatsu).
 
 Tested guest pairings on Linux:
 
@@ -102,11 +138,22 @@ Tested guest pairings on Linux:
   scrolling and drags work from the window (`WINDOW=1`) and over QMP (`tools/qmp.py`).
 - Home: a swipe up from the bottom edge, or a middle click. QEMU turns these into Cmd+H, iOS's Home
   shortcut (the guest does not start its own home gesture from this touchscreen).
+- The window's button bar: Home, Lock, Volume up/down, Screenshot (saved to `~/Pictures/vphone/`),
+  and Fold on an iPhone Duo. `run-vphone.sh` starts it with the window; `TOOLBAR=0` turns it off
+  ([docs/TOOLS.md](docs/TOOLS.md#the-vm-window)).
+- iPhone Duo (iPhone19,4, iOS 27.1): its cover and its unfolded inner display, through vphone-cli
+  2.14's fold patches. The Fold button opens and closes it, and the window turns landscape while it
+  is open.
+
+<p align="center">
+  <img src="docs/screenshots/window-duo-closed.jpg" height="300" alt="iPhone Duo closed, with the window's button bar">
+  <img src="docs/screenshots/window-duo-open.jpg" height="300" alt="iPhone Duo unfolded, the window turned landscape">
+</p>
 - vphoned, vphone-cli's guest daemon, over vsock (port 1339): health, `screen.unlock`, `apps.launch`,
   services, file upload, self-update (`tools/vphoned.sh`, `tools/vphoned-update.sh`).
 - Your own apps: an iOS app built on Linux with [xtool](https://github.com/xtool-org/xtool) installs
   and runs with `tools/install-ipa.py`, no Apple ID or signing needed
-  ([docs/SETUP.md](docs/SETUP.md#6-run-your-own-app)).
+  ([docs/APP-DEVELOPMENT.md](docs/APP-DEVELOPMENT.md): build, run, logs, the edit–build–run loop).
 
 **Creating the VM on Linux, with no Mac**
 
@@ -119,14 +166,14 @@ Tested guest pairings on Linux:
   Apple's `AVPBooter`/`AVPSEPBooter`. Everything else comes from Apple's published IPSWs and
   vphone-cli's release zip.
 
-**Known limits**
+### Known limits
 
-- **Speed.** The guest's arm64e code runs under TCG (there is no hardware virtualization of arm64 on
-  x86). A cold app launch took about 19-20 s and a warm one 4-8 s in an earlier measurement
+- **Speed.** On x86 the guest's arm64e code runs under TCG (there is no hardware virtualization of
+  arm64 on x86); on Apple Silicon it runs natively under KVM ([docs/KVM.md](docs/KVM.md)). A cold app launch took about 19-20 s and a warm one 4-8 s in an earlier measurement
   (2026-10-19); later TCG work made indirect-branch lookups and TLB refills much cheaper.
   Scrolling Settings now runs at about 60-68 frames/s on average, with occasional 50-110 ms stalls
   (guest CPU work at emulated speed).
-- Creating the VM needs root for several steps, about 45 GB free disk, and about an hour plus the
+- Creating the VM needs root for several steps, about 60 GB free disk, and about an hour plus the
   downloads ([docs/CREATE-ON-LINUX.md](docs/CREATE-ON-LINUX.md)).
 - Only the NVIDIA host GPU has been tested. reims-vgpu documents what AMD GPUs need (`/dev/udmabuf`).
 - vphoned's `GET /v1/files/content` stops after 64 KiB on the default vhost-vsock datapath; use
@@ -139,14 +186,36 @@ Tested guest pairings on Linux:
 
 ## Quick start
 
-You need a Linux x86_64 PC with a Vulkan GPU (NVIDIA tested), 16 GB RAM or more, about 100 GB free
-disk, and sudo. No Mac. **Two steps**:
+You need a Linux x86_64 PC with a Vulkan GPU (NVIDIA is the only vendor tested so far), at least
+16 GB RAM, about 100 GB of free disk space, and `sudo` access. No Mac is required. See
+[What you need](docs/SETUP.md#1-what-you-need) for supported distributions and more detail.
+On an Apple Silicon Mac running Linux, install the patched kernel and host settings from
+[docs/KVM.md](docs/KVM.md) first, and run the VM with `ACCEL=kvm`.
+
+Run these commands from a terminal:
 
 ```sh
 git clone https://github.com/YahiaAngelo/vphone-linux.git && cd vphone-linux
-./setup/setup.sh                    # deps + sources + all binaries (re-runnable)
-./setup/create-vm.sh                # pick a device and an iOS version; it creates the VM
+./setup/setup.sh       # Install dependencies and build the tools (safe to re-run)
+./setup/create-vm.sh   # Choose a device and iOS version, then create and start the VM
 ```
+
+The setup scripts guide you through the process. `create-vm.sh` leaves the new VM running and
+unlocked. To start it again later:
+
+```sh
+./setup/start-vm.sh          # Start and unlock a VM (shows a menu if you have several)
+./setup/start-vm.sh --stop   # Shut down iOS
+./setup/start-vm.sh --list   # List your VMs and their running state
+./setup/start-vm.sh --trim   # Reduce background services and resource use
+```
+
+`--trim` (also available on `create-vm.sh`) applies vphoned's `trimmed` service profile: Siri and
+intelligence, Find My, Wallet, Watch, Home, health coaching, telemetry, ads, the App Store and
+sign-in follow-ups stay off, so the guest runs about a third fewer processes and uses less memory
+and disk. It does not make the guest itself faster, but it keeps it steadier. The first boot after
+trimming is busy for about ten minutes while widgets settle. The Weather widget then reads "Weather
+Unavailable"; `tools/service-profile.py CID trimmed --allow com.apple.weatherd` keeps it.
 
 `create-vm.sh` menus down to a tested device/iOS pairing, runs the whole create flow
 (`fw prepare` + `fw patch`, the DFU restore, the SSH-ramdisk CFW install, the snapshot flip),
@@ -172,7 +241,10 @@ instead. The step-by-step manual path, with the packages and every command, is
 | [setup/](setup/README.md) | The two-step setup in this repo: build everything, then pick a device and an iOS version and create the VM |
 | [docs/SETUP.md](docs/SETUP.md) | The manual step-by-step: what you need, dependencies, building, creating the VM, first boot, your own apps |
 | [docs/CREATE-ON-LINUX.md](docs/CREATE-ON-LINUX.md) | The create flow in detail: firmware, restore over USB/IP, custom firmware, first boot |
+| [docs/APP-DEVELOPMENT.md](docs/APP-DEVELOPMENT.md) | Developing iOS apps on Linux with xtool: build, run in the VM, read the log, iterate |
 | [docs/CREATE-ON-MAC.md](docs/CREATE-ON-MAC.md) | Optional: creating the VM with vphone-cli on a Mac and copying it over |
+| [docs/KVM.md](docs/KVM.md) | Running on an Apple Silicon Mac under Linux with KVM: the patched kernel, host settings, known issues |
+| [docs/WSL.md](docs/WSL.md) | Running on Windows 11 under WSL2: what differs (lavapipe, the kernel tree for APFS) and the one-time setup |
 | [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) | Known problems and fixes |
 | [docs/ADVANCED.md](docs/ADVANCED.md) | Building by hand, display scale, services, GPU clocks |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | How the machine model, SEP, GIC, USB touch, vsock and the GPU path fit together |
@@ -195,21 +267,23 @@ vphone-linux/
 ├── tools/                 test, input, vphoned and profiling scripts (docs/TOOLS.md)
 ├── linux-create/          vphone-cli's firmware tooling built for Linux (fw, restore, cfw)
 ├── patches/               small patches for vphone-cli (Mac side)
+├── kvm/                   Apple Silicon hosts: the linux-aurora-kvm package and KVM test tools
+├── examples/              sample iOS apps (PerfTest: a benchmark of the VM)
 ├── docs/
-├── qemu/                  submodule: qemu-vphone, branch vphone
-├── reims-vgpu/            submodule: reims-vgpu fork, branch vphone-next2
-├── metal2vulkan/          submodule: metal2vulkan fork, branch vphone-next2
+├── qemu/                  submodule: qemu-vphone, branch vphone-kvm
+├── reims-vgpu/            submodule: reims-vgpu fork, branch vphone-kvm-up
+├── metal2vulkan/          submodule: metal2vulkan fork, branch vphone-kvm-up2
 ├── vms/                   your VM bundles (ignored by git)
 └── runs/                  test-run output (ignored by git)
 ```
 
 The submodules are [qemu-vphone](https://github.com/YahiaAngelo/qemu-vphone),
 [reims-vgpu](https://github.com/YahiaAngelo/reims-vgpu) and
-[metal2vulkan](https://github.com/YahiaAngelo/metal2vulkan), on the branches `.gitmodules` names (`vphone`, `vphone-next2`, `vphone-next2`).
+[metal2vulkan](https://github.com/YahiaAngelo/metal2vulkan), on the branches above (`.gitmodules`).
 reims-vgpu's `Cargo.toml` takes metal2vulkan from `../metal2vulkan`, so the submodules must stay side by
 side as above. vphone-cli is not a submodule: on a Mac it
 runs from its own releases, and `linux-create/sync-sources.sh` builds its firmware tooling from a
-vphone-cli 2.12.1 checkout without changing its files.
+vphone-cli 2.17.1 checkout without changing its files.
 
 ## Credits (upstream)
 

@@ -2,7 +2,8 @@
 
 The two-step Linux setup, part of this checkout: **build everything, then pick a device and an iOS
 version and create the VM.** The scripts build THIS checkout (VSETUP_SRC defaults to the repo root)
-and keep all state in `~/vphone-setup-work/` plus one directory per VM.
+and keep build/release state in `~/vphone-setup-work/`, firmware in `~/.cache/vphone`, and each VM
+in its own directory.
 
 ```sh
 # from the repo root:
@@ -11,6 +12,11 @@ and keep all state in `~/vphone-setup-work/` plus one directory per VM.
 
 # step 2 — interactive device + iOS version menus, then the full create flow
 ./setup/create-vm.sh
+
+# later — start a VM create-vm.sh made (window + unlock), and stop it
+./setup/start-vm.sh                 # NAME, or a menu when there are several
+./setup/start-vm.sh --stop
+./setup/start-vm.sh --list
 ```
 
 Non-interactive:
@@ -26,8 +32,8 @@ Non-interactive:
 
 | Device | iOS | cloudOS | Preset | State |
 |---|---|---|---|---|
-| `iPhone17,3` (iPhone 16 Pro) | **26.6.2** (23G90) | `26.4-23E5207q` | standard | end-to-end: home screen |
-| `iPhone17,3` (iPhone 16 Pro) | **27.0.1** (24A446) | `26.4-23E5207q` | standard | end-to-end with create-vm.sh: home screen at 2x |
+| `iPhone17,3` (iPhone 16) | **26.6.2** (23G90) | `26.4-23E5207q` | standard | end-to-end: home screen |
+| `iPhone17,3` (iPhone 16) | **27.0.1** (24A446) | `26.4-23E5207q` | standard | end-to-end with create-vm.sh: home screen at 2x |
 | `iPhone19,4` (iPhone Duo) | **27.1** (24A94425) | `26.4-23E5207q` | standard | home screen (keep at 3x) |
 
 iOS 27 pairings need this repo's QEMU (it implements FEAT_CSSC — without it the
@@ -43,9 +49,10 @@ macOS kmutil (refused here).
 
 `setup.sh` (phases: `deps`, `sources`, `build`, `release`, `all`):
 
-1. **deps** — installs the distro's packages (Fedora / Debian / Ubuntu / Arch), rustup,
-   Swift (for vphone-cli's Linux tooling), rcodesign; checks `vm.max_map_count`
-   and `/dev/vhost-vsock`.
+1. **deps** — installs the distro's packages (Fedora, Debian 13+ / Ubuntu 25.04+, Arch and
+   Omarchy; the lists are `lib/packages.sh`), rustup, Swift (for vphone-cli's Linux tooling,
+   through swiftly), rcodesign; sets `vm.max_map_count` and `/dev/vhost-vsock` where missing,
+   and on Hyprland (Omarchy) offers the iPhone-window rule.
 2. **sources** — this checkout (or a `--src` second one) and its three QEMU/GPU submodules.
 3. **build** — reims-vgpu → QEMU (`-M vresearch101`) → vphone-cli's firmware
    tooling for Linux → the restore QEMU (`vusb-restore`) → the 32 KiB usbmuxd.
@@ -59,7 +66,7 @@ macOS kmutil (refused here).
 and menus down to one of the tested pairings — e.g.
 
 ```text
-iPhone17,3 (iPhone 16 Pro)
+iPhone17,3 (iPhone 16)
   iOS 26.6.2 | build 23G90 | cloudOS 26.4-23E5207q | standard | linux-tested recommended
   iOS 27.0.1 | build 24A446 | cloudOS 26.4-23E5207q | standard | linux-tested mac-tested
 iPhone18,2 (iPhone 17 Pro Max)
@@ -68,7 +75,8 @@ iPhone11,6 (iPhone XS Max)
   iOS 18.7.2 | ... | needs-mac-builder (refused here with instructions)
 ```
 
-Then it runs the whole Linux create flow (`fw prepare` + `fw patch`, the DFU
+Then it runs the whole Linux create flow (the GPU driver's one-time extraction from a stock
+cloudOS restore, `fw prepare` + `fw patch`, the DFU
 restore, the SSH-ramdisk CFW install, the snapshot flip, the first boot and
 unlock) with one state file per VM, so re-runs resume from the step that
 failed. QEMU is started exactly once (the "first boot" step) and never
@@ -92,6 +100,7 @@ macOS instructions instead of pretending they work on Linux alone.
 | `--cid N` | the VM's vsock CID (default 3; pick another next to a running VM) |
 | `GPU_DRIVER_BUNDLE=` | path to `AppleParavirtGPUMetalIOGPUFamily.bundle` |
 | `IPSW_URL=`, `CLOUDOS_IPSW_URL=` | restore-image URLs instead of local files |
+| `VSETUP_CACHE=` | firmware cache and GPU-driver lookup directory (default `~/.cache/vphone`); set it to use a filesystem with more space |
 
 Pairings labeled **TESTED-ON-LINUX** in `--list` are fully supported here
 (today: iPhone17,3 + iOS 26.6.2 and 27.0.1, iPhone19,4 + iOS 27.1); everything else is

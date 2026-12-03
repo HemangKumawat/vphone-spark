@@ -12,15 +12,78 @@ VSETUP_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 VSETUP_SRC=${VSETUP_SRC:-$VSETUP_ROOT/..}                      # git checkout + submodules
 VSETUP_RELEASE=${VSETUP_RELEASE:-$HOME/vphone-setup-work/vphone-release}  # vphone-cli release zip tree
 VSETUP_DEVICES=${VSETUP_DEVICES:-$HOME/vphone-setup-work/devices}         # created VM bundles ("library")
+VSETUP_CACHE=${VSETUP_CACHE:-$HOME/.cache/vphone}              # firmware and GPU-driver cache
 VSETUP_DATA=${VSETUP_DATA:-$VSETUP_ROOT/data}
-VPHONE_CLI_VERSION=${VPHONE_CLI_VERSION:-2.13.4}
-VPHONE_CLI_PUBLIC=${VPHONE_CLI_PUBLIC:-2.13.4}                 # the pairing linux-create is synced against
-VPHONE_CLI_REPO=https://github.com/Lakr233/vphone-cli.git
+VPHONE_CLI_VERSION=${VPHONE_CLI_VERSION:-2.17.1}
+VPHONE_CLI_PUBLIC=${VPHONE_CLI_PUBLIC:-2.17.1}                 # public guest resources
+VPHONE_CLI_REPO=${VPHONE_CLI_REPO:-https://github.com/Lakr233/vphone-cli.git}
+VPHONE_CLI_REF=${VPHONE_CLI_REF:-$VPHONE_CLI_VERSION}           # source tag, branch or commit
 VPHONE_LINUX_BRANCH=${VPHONE_LINUX_BRANCH:-development}        # the branch the sources clone checks out
 
 log()  { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33mWARN\033[0m %s\n' "$*" >&2; }
 die()  { printf '\033[1;31mERROR\033[0m %s\n' "$*" >&2; exit 1; }
+
+check_vm_disk_space() {
+  local dir free
+  for dir in "$VSETUP_DEVICES" "$VSETUP_CACHE"; do
+    mkdir -p "$dir"
+    free=$(df -P -BG "$dir" | awk 'NR == 2 { sub(/G$/, "", $4); print $4 }')
+    if [ "${free:-0}" -lt 25 ]; then
+      die "only ${free} GB free under $dir: making a VM needs about 60 GB (set VSETUP_DEVICES and/or VSETUP_CACHE to paths on a larger filesystem)"
+    elif [ "$free" -lt 60 ]; then
+      warn "only ${free} GB free under $dir: making a VM needs about 60 GB in all"
+    fi
+  done
+}
+
+ensure_vphone_cli_source() {
+  local src=$1 fresh=0 actual expected origin selected_origin tag
+  local fetch_args=()
+  if [ -n "${VPHONE_CLI:-}" ]; then
+    [ -d "$src" ] || die "no vphone-cli checkout at $src"
+    return 0
+  fi
+  [[ -n $VPHONE_CLI_REF && $VPHONE_CLI_REF != -* ]] || die "invalid VPHONE_CLI_REF"
+  if [ -e "$src" ] || [ -L "$src" ]; then
+    [ "$(git -C "$src" rev-parse --show-toplevel 2>/dev/null)" = "$(realpath "$src")" ] ||
+      die "not a vphone-cli checkout: $src; preserve it and select another source directory"
+    origin=$(git -C "$src" config --get remote.origin.url) || die "source checkout has no origin: $src"
+    selected_origin=$VPHONE_CLI_REPO
+    while [[ $origin == */ ]]; do origin=${origin%/}; done
+    while [[ $selected_origin == */ ]]; do selected_origin=${selected_origin%/}; done
+    [ "${origin%.git}" = "${selected_origin%.git}" ] || die "source origin differs from VPHONE_CLI_REPO: $src"
+    [ -z "$(git -C "$src" status --porcelain)" ] ||
+      die "source checkout has local changes: $src; preserve them before building a pinned ref"
+  else
+    mkdir -p "$(dirname "$src")" || die "cannot create source parent: $src"
+    mkdir "$src" || die "cannot create source directory: $src"
+    git init --quiet "$src" || die "cannot initialize source checkout: $src"
+    git -C "$src" remote add origin "$VPHONE_CLI_REPO" || die "cannot configure source origin: $src"
+    fresh=1
+  fi
+  tag=${VPHONE_CLI_REF#refs/tags/}
+  if [[ $VPHONE_CLI_REF =~ ^[[:xdigit:]]{40}$ ]] &&
+     expected=$(git -C "$src" rev-parse --verify --end-of-options "$VPHONE_CLI_REF^{commit}" 2>/dev/null); then
+    : # Reuse an already fetched immutable commit without a network request.
+  elif [[ ! $VPHONE_CLI_REF =~ ^[[:xdigit:]]{40}$ && $VPHONE_CLI_REF != refs/heads/* ]] &&
+       expected=$(git -C "$src" rev-parse --verify --end-of-options "refs/tags/$tag^{commit}" 2>/dev/null); then
+    : # A locally resolved tag can also be rebuilt offline.
+  else
+    log "Fetching vphone-cli source $VPHONE_CLI_REF"
+    [ "$fresh" = 0 ] || fetch_args+=(--depth 1)
+    git -C "$src" fetch "${fetch_args[@]}" \
+      --refmap='refs/tags/*:refs/tags/*' --refmap='+refs/heads/*:refs/remotes/origin/*' \
+      origin "$VPHONE_CLI_REF" || die "cannot fetch source ref $VPHONE_CLI_REF"
+    expected=$(git -C "$src" rev-parse --verify 'FETCH_HEAD^{commit}') || die "fetched source is not a commit"
+  fi
+  if [ "$fresh" = 1 ]; then
+    git -C "$src" checkout --quiet --detach "$expected" || die "cannot select source commit $expected"
+  fi
+  actual=$(git -C "$src" rev-parse --verify HEAD) || die "source checkout has no HEAD: $src"
+  [ "$actual" = "$expected" ] ||
+    die "source checkout is at $actual, expected $expected; preserve $src and select another checkout"
+}
 
 confirm() { # confirm <prompt>
   [ "${VSETUP_ASSUME_YES:-0}" = 1 ] && return 0
@@ -50,7 +113,32 @@ pick_json() { _json "$@"; }
   fi
 }
 
+# The package family: fedora, debian or arch (derivatives such as CachyOS,
+# EndeavourOS, Manjaro or Garuda map to arch through ID_LIKE).
+# os_release <KEY>: one /etc/os-release field, unquoted (read, not sourced: the file sets NAME,
+# VERSION... which scripts here use for their own things).
+os_release() { sed -n "s/^$1=//p" /etc/os-release 2>/dev/null | tr -d "\"'" | head -1; }
+
+distro_family() {
+  local id like
+  id=$(os_release ID); id=${id:-unknown}
+  like=$(os_release ID_LIKE)
+  case " $id $like " in
+    *" arch "*|*" cachyos "*|*" manjaro "*|*" endeavouros "*) echo arch ;;
+    *" fedora "*|*" rhel "*) echo fedora ;;
+    *" debian "*|*" ubuntu "*|*" linuxmint "*) echo debian ;;
+    *) echo "$id" ;;
+  esac
+}
+
 have() { command -v "$1" >/dev/null 2>&1; }
+
+# Omarchy (Arch + Hyprland, omarchy.org) says ID=arch; it is recognised by its own files.
+is_omarchy() { have omarchy-version || [ -d /usr/share/omarchy ]; }
+
+# WSL2 (Windows Subsystem for Linux): a Microsoft kernel with no distro headers package,
+# the GPU reached through /dev/dxg (Mesa's dzn Vulkan driver) and Windows drives on /mnt.
+is_wsl() { [ -n "${WSL_DISTRO_NAME:-}" ] || grep -qi microsoft /proc/sys/kernel/osrelease 2>/dev/null; }
 
 require_root() {
   [ "$(id -u)" = 0 ] || die "this step needs root (built-in steps tell you when)"

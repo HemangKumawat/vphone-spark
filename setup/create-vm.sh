@@ -4,6 +4,7 @@
 #   ./create-vm.sh                                 # interactive menus
 #   ./create-vm.sh --device "iPhone17,3" --ios 26.6.2
 #   ./create-vm.sh --list                          # devices + tested pairings
+#   ./create-vm.sh --trim ...                      # also turn off ~137 background daemons (see below)
 #   ./create-vm.sh --dry-run --device ... --ios ... # print the pipeline, run nothing
 #
 # The pipeline is vphone-cli's Linux firmware flow (docs/SETUP.md §5) with one
@@ -16,8 +17,16 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/common.sh"
 # it), and the release phase links it at the checkout root: run from there wherever we were called.
 cd "$VSETUP_SRC"
 
+# Timeouts (seconds) and helper readiness are configurable by vphone-linux callers. The defaults
+# leave room for slow hosts (WSL, software rendering): the first-boot data migration has taken over
+# 2 h there (#17), so it has no limit unless VPHONE_MIGRATION_TIMEOUT sets one (0 = none).
+VPHONE_CREATOR_USB_READY=${VPHONE_CREATOR_USB_READY:-0}
+VPHONE_FIRST_BOOT_TIMEOUT=${VPHONE_FIRST_BOOT_TIMEOUT:-1800}
+VPHONE_SHUTDOWN_TIMEOUT=${VPHONE_SHUTDOWN_TIMEOUT:-600}
+VPHONE_MIGRATION_TIMEOUT=${VPHONE_MIGRATION_TIMEOUT:-0}
+
 DEVICE=${DEVICE:-} IOS=${IOS:-} CLOUDOS_PICK=${CLOUDOS_PICK:-}
-SCALE=${SCALE:-1} NAME=${NAME:-} DRY=0 LIST=0 CID=${CID:-3}
+SCALE=${SCALE:-1} NAME=${NAME:-} DRY=0 LIST=0 CID=${CID:-3} TRIM=${TRIM:-0}
 while [ $# -gt 0 ]; do
   case $1 in
     --device)  DEVICE=$2; shift ;;
@@ -27,6 +36,7 @@ while [ $# -gt 0 ]; do
     --scale)   SCALE=$2; shift ;;   # display scale: 1 (default; 2 on iOS 27) | 2 | 3
     --cid)     CID=$2; shift ;;     # the VM's vsock CID (default 3; another VM may hold it)
     --dry-run) DRY=1 ;;
+    --trim)    TRIM=1 ;;            # vphoned's trimmed service profile (tools/service-profile.py)
     --list)    LIST=1 ;;
     -y)        export VSETUP_ASSUME_YES=1 ;;
     *) die "unknown option: $1" ;;
@@ -46,6 +56,14 @@ if [ "$LIST" = 1 ]; then
   done < <(python3 "$J" devices)
   exit 0
 fi
+
+check_first_boot_caller() {
+  local check=${VPHONE_FIRST_BOOT_CHECK:-}
+  [ -n "$check" ] || return 0
+  [[ $check = /* && -f $check && -x $check ]] ||
+    die "VPHONE_FIRST_BOOT_CHECK must name an absolute executable regular file"
+}
+check_first_boot_caller
 
 # ------------------------------------------------------------- pick device --
 device_menu() {
@@ -104,7 +122,7 @@ fi
 NAME=${NAME:-vphone-${DEVICE//,/-}-${IOS//./}}
 VM=$VSETUP_DEVICES/$NAME
 STATE=$VM/.create-state
-[ "$DRY" = 1 ] || mkdir -p "$VM"
+[ "$DRY" = 1 ] || { mkdir -p "$VM"; printf '%s\n' "$CID" > "$VM/cid"; }   # for start-vm.sh
 
 # iOS 27 does not go below 2x (docs/ADVANCED.md "Display scale").
 case $IOS in
@@ -139,11 +157,28 @@ log "iOS:     $IOS (build $PAIR_BUILD)   cloudOS: $PAIR_CLOUDOS   preset: $PAIR_
 log "VM:      $VM   (scale ${SCALE}x, vsock CID $CID)"
 [ "$DRY" = 1 ] && log "DRY RUN: nothing below executes."
 
-VC=$VSETUP_SRC/linux-create/.build/out/out/Products/Debug-linux-$(uname -m)/vphone-cli
+cli_products=$VSETUP_SRC/linux-create/.build/out/out/Products
+cli_arch=$(uname -m)
+export VC=$cli_products/Release-linux-$cli_arch/vphone-cli
+if [ ! -x "$VC" ] && [ -x "$cli_products/Debug-linux-$cli_arch/vphone-cli" ]; then
+  VC=$cli_products/Debug-linux-$cli_arch/vphone-cli
+  warn "Release vphone-cli is not built. This invocation is using the existing Debug product: $VC"
+fi
 QEMU_RUN=$VSETUP_SRC/run-vphone.sh
 T=$VSETUP_SRC/tools
-ECID=$(cat "$VM/ecid" 2>/dev/null || echo 0x0)
-CACHE=$HOME/.cache/vphone
+ECID=$(cat "$VM/ecid" 2>/dev/null || true)
+CACHE=$VSETUP_CACHE
+
+check_sshrd_bootstrap() {
+  SSHRD_BOOTSTRAP_MODE=$("$T/sshramdisk-bootstrap/build.sh" --mode)
+  if [ "$SSHRD_BOOTSTRAP_MODE" = prebuilt ]; then
+    python3 "$T/sshramdisk-bootstrap/check.py" "$VPHONE_SSHRD_BOOTSTRAP"
+  elif [ "$SSHRD_BOOTSTRAP_MODE" = source ]; then
+    "$T/sshramdisk-bootstrap/build.sh" --check
+  elif [ "${VPHONE_ECID+x}" = x ]; then
+    die "VPHONE_ECID requires VPHONE_SSHRD_BOOTSTRAP or VPHONE_SSHRD_BOOTSTRAP_BUILD=1 during VM creation"
+  fi
+}
 
 do_sanity() {
   if [ "$DRY" = 1 ]; then
@@ -153,30 +188,76 @@ do_sanity() {
   for one in "$VC" "$QEMU_RUN" "$VSETUP_SRC/OpenAVB/OpenAVB.bin" "$VSETUP_SRC/OpenSEP/OpenSEP.bin"; do
     [ -e "$one" ] || { warn "missing: $one — run ./setup.sh first"; missing=1; }
   done
-  [ "$missing" = 0 ]
+  [ "$missing" = 0 ] || return 1
+  # Check before downloading firmware or restoring a VM, rather than at CFW.
+  check_sshrd_bootstrap
+  # The VM grows to 20-25 GB, firmware takes ~11 GB in the cache, and the restore tree
+  # needs ~15 GB more while the VM is made: about 60 GB in all.
+  check_vm_disk_space
 }
 
 do_bundle() {
+  if [ "$DRY" = 0 ] && [ -e "$VM/Disk.img" ]; then
+    local file
+    for file in config.plist ecid nvram.bin SEPStorage OpenAVB.bin OpenSEP.bin gfx-res gfx-res.3x; do
+      [ -s "$VM/$file" ] || die "existing Disk.img has an incomplete VM bundle ($file missing); preserve and inspect $VM"
+    done
+    ECID=$(cat "$VM/ecid")
+    log "  keeping the existing VM bundle and disk: $VM"
+    return 0
+  fi
+  if [ "$DRY" = 0 ]; then
+    local file
+    for file in config.plist ecid nvram.bin SEPStorage; do
+      [ ! -e "$VM/$file" ] || die "refusing to replace the partial VM bundle: $VM/$file"
+    done
+  fi
   dry python3 "$VSETUP_ROOT/lib/make-bundle.py" "$VM" "$DEVICE" "$SCALE"
   dry cp "$VSETUP_SRC/OpenAVB/OpenAVB.bin" "$VM/OpenAVB.bin"
   dry cp "$VSETUP_SRC/OpenSEP/OpenSEP.bin" "$VM/OpenSEP.bin"
-  ECID=$(cat "$VM/ecid" 2>/dev/null || echo 0x0)
+  ECID=$(cat "$VM/ecid" 2>/dev/null || true)
+}
+
+# Bind only the explicitly selected ECID-aware bootstrap. Stock staging retains
+# its legacy serial and does not gain a Darwin SDK dependency.
+bind_vm_ecid() {
+  [ "$DRY" = 1 ] && return 0
+  [ -s "$VM/ecid" ] || die "missing ECID in VM bundle: $VM/ecid"
+  ECID=$(cat "$VM/ecid")
+  local selected requested
+  selected=${ECID,,}
+  selected=${selected#0x}
+  [[ "$selected" =~ ^[[:xdigit:]]{1,16}$ ]] || die "invalid ECID in VM bundle: $ECID"
+  while [[ ${#selected} -gt 1 && ${selected:0:1} == 0 ]]; do selected=${selected:1}; done
+  [ "$selected" != 0 ] || die "zero ECID in VM bundle: $VM/ecid"
+  if [ "${VPHONE_ECID+x}" = x ]; then
+    requested=${VPHONE_ECID,,}
+    requested=${requested#0x}
+    [[ "$requested" =~ ^[[:xdigit:]]{1,16}$ ]] || die "VPHONE_ECID must be 1-16 hexadecimal digits, optionally prefixed with 0x"
+    while [[ ${#requested} -gt 1 && ${requested:0:1} == 0 ]]; do requested=${requested:1}; done
+    [ "$requested" = "$selected" ] || die "VPHONE_ECID does not match the selected VM bundle"
+  fi
+  # A resumed run can have recorded sanity checks from a different bootstrap mode.
+  check_sshrd_bootstrap
+  if [ "$SSHRD_BOOTSTRAP_MODE" != stock ]; then
+    export VPHONE_ECID=$ECID
+  fi
 }
 
 # The firmware the pairing names: the iOS restore and the cloudOS image, resolved by
 # vphone-cli's fw catalog (IPSW_URL=/CLOUDOS_IPSW_URL= override it). Files land in
-# ~/.cache/vphone and are reused. Resolved on every run (prepare needs the paths); a download
+# $VSETUP_CACHE and are reused. Resolved on every run (prepare needs the paths); a download
 # happens only for a file that is not there yet.
 resolve_firmware() {
-  IOS_LOCAL='' CLOUDOS_LOCAL=''
+  IOS_LOCAL='' CLOUDOS_LOCAL='' IOS_SIZE='' CLOUD_SIZE=''
   local ios_file='' ios_url='' cloud_file='' cloud_url='' resolved
   if [ -n "${IPSW_URL:-}" ]; then
     ios_url=$IPSW_URL ios_file=$(basename "$IPSW_URL")
   elif [ -x "$VC" ]; then
     resolved=$(python3 "$VSETUP_ROOT/lib/get-firmware.py" "$VC" "$DEVICE" "$IOS" "$PAIR_CLOUDOS") ||
       die "fw catalog has no pairing for $DEVICE $IOS — pass IPSW_URL= and CLOUDOS_IPSW_URL="
-    IFS=$'\t' read -r ios_file ios_url <<< "$(printf '%s\n' "$resolved" | sed -n 1p)"
-    IFS=$'\t' read -r cloud_file cloud_url <<< "$(printf '%s\n' "$resolved" | sed -n 2p)"
+    IFS=$'\t' read -r ios_file ios_url IOS_SIZE <<< "$(printf '%s\n' "$resolved" | sed -n 1p)"
+    IFS=$'\t' read -r cloud_file cloud_url CLOUD_SIZE <<< "$(printf '%s\n' "$resolved" | sed -n 2p)"
   else
     log "  (vphone-cli not built: firmware resolution skipped)"
     ios_file=$PAIR_IPSW
@@ -190,39 +271,90 @@ resolve_firmware() {
 }
 resolve_firmware
 
+# The size the server reports for URL $1 (empty when it reports none).
+remote_size() {
+  curl -sIL --retry 3 "$1" 2>/dev/null | tr -d '\r' |
+    awk 'tolower($1) == "content-length:" { n = $2 } END { if (n > 0) print n }'
+}
+# Download URL $1 to $2 unless $2 is complete. The download goes to $2.part and resumes there
+# after an interruption (curl -C -); a file is complete when its size is $3 (where the pairing
+# knows it) or the server's, and only a complete one is renamed to $2. A short $2 left by an
+# older run is resumed the same way.
+fetch() {
+  local url=$1 out=$2 want=${3:-} have
+  [ -n "$want" ] || want=$(remote_size "$url")
+  if [ -s "$out" ]; then
+    have=$(stat -c %s "$out")
+    if [ -z "$want" ] || [ "$have" = "$want" ]; then return 0; fi
+    if [ "$have" -lt "$want" ]; then
+      warn "  $(basename "$out") is incomplete ($have of $want bytes): resuming it"
+      mv -f "$out" "$out.part"
+    else
+      warn "  $(basename "$out") is larger than the server's ($have > $want bytes): downloading it again"
+      rm -f "$out"
+    fi
+  fi
+  log "  downloading $(basename "$out")${want:+ ($((want / 1048576)) MiB)}"
+  until curl -L --fail --retry 5 --retry-all-errors -C - -o "$out.part" "$url"; do
+    # 416: the part is already whole (or larger than the file); anything else: try again.
+    [ -n "$want" ] && [ "$(stat -c %s "$out.part" 2>/dev/null || echo 0)" -ge "$want" ] && break
+    warn "  the download stopped; resuming in 10 s (Ctrl+C stops; a re-run resumes too)"
+    sleep 10
+  done
+  have=$(stat -c %s "$out.part")
+  if [ -n "$want" ] && [ "$have" != "$want" ]; then
+    die "$(basename "$out"): $have bytes downloaded, $want expected; delete $out.part and re-run"
+  fi
+  mv -f "$out.part" "$out"
+}
 do_firmware() {
   [ "$DRY" = 1 ] || mkdir -p "$CACHE"
-  if [ -n "$CLOUD_URL" ] && [ ! -s "$CLOUDOS_LOCAL" ]; then
-    dry curl -L --retry 3 -o "$CLOUDOS_LOCAL" "$CLOUD_URL"
+  if [ -n "$CLOUD_URL" ]; then
+    dry fetch "$CLOUD_URL" "$CLOUDOS_LOCAL" "$CLOUD_SIZE"
   fi
-  if [ -n "$IOS_URL" ] && [ ! -s "$IOS_LOCAL" ]; then
-    dry curl -L --retry 3 -o "$IOS_LOCAL" "$IOS_URL"
+  if [ -n "$IOS_URL" ]; then
+    dry fetch "$IOS_URL" "$IOS_LOCAL" "$IOS_SIZE"
   fi
   log "  firmware: $IOS_LOCAL + ${CLOUDOS_LOCAL:-cloudOS $PAIR_CLOUDOS}"
 }
 
+# The GPU driver's cryptex keys are not public (Apple answers 403 for the 23E5207q), so it
+# comes from a stock cloudOS restore. Look in the usual places; GPU_DRIVER_BUNDLE= wins.
+find_gpu_bundle() {
+  local cand
+  for cand in "${GPU_DRIVER_BUNDLE:-}" "$VSETUP_RELEASE/AppleParavirtGPUMetalIOGPUFamily.bundle" \
+              "$CACHE/AppleParavirtGPUMetalIOGPUFamily.bundle"; do
+    [ -n "$cand" ] && [ -d "$cand" ] && { printf '%s\n' "$cand"; return 0; }
+  done
+  return 1
+}
+
+# Extract the GPU driver once (shared by every VM): tools/gpu-driver-from-cloudos.sh restores
+# the stock cloudOS just downloaded into a temporary VM (~20-30 min) and keeps only the driver,
+# in $VSETUP_RELEASE. It needs the same USB helpers as the restore below.
+do_gpu_driver() {
+  if find_gpu_bundle >/dev/null; then log "  GPU driver: $(find_gpu_bundle)"; return 0; fi
+  [ "$DRY" = 1 ] || [ -s "$CLOUDOS_LOCAL" ] ||
+    die "the cloudOS IPSW is missing ($CLOUDOS_LOCAL); pass CLOUDOS_IPSW_URL= or GPU_DRIVER_BUNDLE="
+  log "  Extracting the GPU driver from a stock cloudOS restore (once; about 20-30 minutes)"
+  usb_helpers
+  dry env VC="$VC" "$T/gpu-driver-from-cloudos.sh" "$CLOUDOS_LOCAL" "$VSETUP_RELEASE"
+}
+
 do_prepare() {
-  # The GPU driver's cryptex keys are not public (Apple answers 403 for the 23E5207q), so it
-  # comes from a stock cloudOS restore. Look in the usual places; GPU_DRIVER_BUNDLE= wins.
-  local gpu_bundle=${GPU_DRIVER_BUNDLE:-} cand
-  if [ -z "$gpu_bundle" ]; then
-    for cand in "$VSETUP_RELEASE/AppleParavirtGPUMetalIOGPUFamily.bundle" \
-                "$CACHE/AppleParavirtGPUMetalIOGPUFamily.bundle"; do
-      [ -d "$cand" ] && { gpu_bundle=$cand; break; }
-    done
-  fi
-  [ "$DRY" = 1 ] || [ -d "$gpu_bundle" ] || die "GPU driver bundle not found (SETUP.md §5.4). Do one of:
-     • sudo $T/gpu-driver-from-cloudos.sh (restores a stock cloudOS once and extracts it),
-     • or copy one to $VSETUP_RELEASE/AppleParavirtGPUMetalIOGPUFamily.bundle,
+  local gpu_bundle
+  gpu_bundle=$(find_gpu_bundle) || gpu_bundle=${GPU_DRIVER_BUNDLE:-$VSETUP_RELEASE/AppleParavirtGPUMetalIOGPUFamily.bundle}
+  [ "$DRY" = 1 ] || [ -d "$gpu_bundle" ] || die "GPU driver bundle not found. Re-run ./setup/create-vm.sh (its gpu-driver step extracts it), or
+     • copy one to $VSETUP_RELEASE/AppleParavirtGPUMetalIOGPUFamily.bundle,
      • or set GPU_DRIVER_BUNDLE=/path/to/AppleParavirtGPUMetalIOGPUFamily.bundle"
-  # An existing restore tree is a prepare that did not finish (or a patch that failed part way,
-  # which leaves files patched in place with no originals kept): fw prepare refuses to overwrite
-  # it, so it goes, and the firmware is prepared again from the IPSWs.
-  local tree
+  # Keep partial work for inspection before preparing a fresh tree from the IPSWs.
+  local tree backup
   for tree in "$VM"/*_Restore "$VM/FirmwareOriginals"; do
     [ -e "$tree" ] || continue
-    log "  removing the unfinished $(basename "$tree") of an earlier run"
-    dry rm -rf "$tree"
+    backup=$tree.incomplete-$(date -u +%Y%m%dT%H%M%S%N)-$$
+    while [ -e "$backup" ]; do backup=$backup-1; done
+    log "  preserving the unfinished $(basename "$tree") at $backup"
+    dry mv -- "$tree" "$backup"
   done
   dry "$VC" fw prepare -l "$VSETUP_DEVICES" "$NAME" \
       -i "${IPSW_URL:-$IOS_LOCAL}" -c "${CLOUDOS_LOCAL:-$PAIR_CLOUDOS}" \
@@ -250,7 +382,19 @@ do_patch() {
 # /run so a re-run does not start a second one.
 AUTOATTACH_PID=/run/vphone-usbip-autoattach.pid
 usb_helpers() {
-  dry sudo -v
+  if [ "$VPHONE_CREATOR_USB_READY" = 1 ]; then
+    case ${USBMUXD_SOCKET_ADDRESS:-} in
+      UNIX:/*) ;;
+      *) die "VPHONE_CREATOR_USB_READY requires USBMUXD_SOCKET_ADDRESS=UNIX:/absolute/path" ;;
+    esac
+    [ "$DRY" = 1 ] || [ -S "${USBMUXD_SOCKET_ADDRESS#UNIX:}" ] ||
+      die "the private usbmuxd socket is missing: ${USBMUXD_SOCKET_ADDRESS#UNIX:}"
+    log "  using the creator's private usbmuxd and USB/IP helpers"
+    return 0
+  fi
+  # `sudo true`, not `sudo -v`: -v asks for a password unless every sudoers entry is NOPASSWD
+  # (verifypw=all), so a NOPASSWD rule next to the usual wheel one would still prompt.
+  dry sudo true
   dry sudo "$T/usbmuxd-32k.sh"
   if [ "$DRY" = 0 ] && sudo test -s "$AUTOATTACH_PID" &&
      sudo test -d "/proc/$(sudo cat "$AUTOATTACH_PID")"; then
@@ -262,9 +406,21 @@ usb_helpers() {
 
 do_restore() {
   usb_helpers
+  dry "$T/dfu-stop.sh" "$VM"     # a QEMU left by an earlier, failed attempt
+  # An earlier attempt that failed part way left an APFS container on Disk.img (this restore's
+  # newfs_apfs then fails: "Resource busy"), firmware in nvram.bin and keys in SEPStorage: restore
+  # onto blank ones, as make-bundle.py made them. Nothing on them is kept until this step is done.
+  local f size
+  [ "$DRY" = 1 ] || for f in Disk.img nvram.bin SEPStorage; do
+    size=$(stat -c %s "$VM/$f")
+    truncate -s 0 "$VM/$f" && truncate -s "$size" "$VM/$f"
+  done
   dry "$T/dfu-up.sh" "$VM" "$VM/.runs-dfu"
-  dry "$VC" recovery-probe --ecid "$ECID" --timeout 180
-  dry env VPHONE_RESTORE_TIMEOUT_SCALE=10 "$VC" restore -l "$VSETUP_DEVICES" "$NAME" --ecid "$ECID" -v
+  dry "$VC" recovery-probe --ecid "$ECID" --timeout 180 || { "$T/dfu-diagnose.sh" "$VM/.runs-dfu"; return 1; }
+  # restore-wait.sh: the tool can wait forever for the device to come back after a finished
+  # restore (issue #19); the log is $VM/.runs-dfu/restore.log.
+  dry env VPHONE_RESTORE_TIMEOUT_SCALE=10 SHOW=1 "$T/restore-wait.sh" "$VM/.runs-dfu/restore.log" \
+    "$VC" restore -l "$VSETUP_DEVICES" "$NAME" --ecid "$ECID" -v
   dry "$T/dfu-stop.sh" "$VM"     # this VM's QEMU only, matched by its Disk.img
 }
 
@@ -282,18 +438,36 @@ if [ -f /mnt7/AA.gl ]; then
 fi
 true'
 
+# What the SSH ramdisk wait sees: the guest's USB device on the host, usbmuxd's view, and ssh's
+# last error.
+sshrd_status() {
+  local apple mux
+  apple=$(lsusb 2>/dev/null | grep -i ' 05ac:' | sed 's/^/      /' || true)
+  mux=$(timeout 10 python3 "$T/usbmux-connect.py" list 2>&1 | sed 's/^/      /' || true)
+  warn "SSH ramdisk not answering yet. Apple USB devices on the host:"
+  printf '%s\n' "${apple:-      (none: the USB/IP attach loop has not attached the guest; see /tmp/vphone-usbip-autoattach.log)}" >&2
+  printf '   usbmuxd devices (05ac:12a8 = the booted ramdisk):\n%s\n' "${mux:-      (none: see /tmp/usbmuxd-32k.log)}" >&2
+  printf '   ssh: %s\n' "$(grep -v -E '^Warning: Permanently added' "$1" | tail -2 | tr '\n' ' ')" >&2
+  printf '   guest serial: %s\n' "$(tail -1 "$VM/.runs-sshrd/serial.log" 2>/dev/null | cut -c1-160)" >&2
+}
+
 do_cfw() {
+  local cfw_work_parent=${VPHONE_CFW_WORK_PARENT:-/var/tmp}
   usb_helpers
   # The SSH tools the ramdisk gets (dropbear, bash, sftp-server, ...): fetched once, pinned and
   # checksummed (tools/ssh-ramdisk-stage.sh).
   if [ "$DRY" = 1 ] || [ ! -e "$VSETUP_SRC/runs/sshramdisk/ssh-root/usr/local/bin/dropbear" ]; then
     dry "$T/ssh-ramdisk-stage.sh"
+  else
+    # Upgrade cached staging trees that still advertise SSHRD's generic serial.
+    dry "$T/ssh-ramdisk-stage.sh" --bootstrap-only
   fi
   dry bash "$T/ssh-ramdisk-rebuild-signed.sh" "$VSETUP_DEVICES" "$NAME"
   dry "$T/restore-tree-mode.sh" "$VSETUP_DEVICES" "$NAME" ssh
   dry python3 "$T/nvram-autoboot.py" "$VM/nvram.bin" --auto-boot false
+  dry "$T/dfu-stop.sh" "$VM"     # a QEMU left by an earlier, failed attempt
   dry "$T/dfu-up.sh" "$VM" "$VM/.runs-sshrd"
-  dry "$VC" recovery-probe --ecid "$ECID" --timeout 180
+  dry "$VC" recovery-probe --ecid "$ECID" --timeout 180 || { "$T/dfu-diagnose.sh" "$VM/.runs-sshrd"; return 1; }
   # --boot-ramdisk ends by waiting for restore mode, which the SSH ramdisk never enters: it runs
   # in the background under a time limit, and the step goes on once SSH answers.
   if [ "$DRY" = 1 ]; then
@@ -304,15 +478,18 @@ do_cfw() {
       "$VC" restore -l "$VSETUP_DEVICES" "$NAME" --ecid "$ECID" --boot-ramdisk -v \
       > "$VM/.runs-sshrd/boot-ramdisk.log" 2>&1 &
     log "  waiting for the SSH ramdisk (log: $VM/.runs-sshrd/boot-ramdisk.log)"
-    local tries=0
-    until timeout 60 "$T/ssh-ramdisk.sh" id >/dev/null 2>&1; do
-      tries=$((tries + 1)); [ "$tries" -lt 60 ] || die "the SSH ramdisk did not answer in 30 min"
+    local tries=0 sshlog=$VM/.runs-sshrd/ssh-wait.log
+    until timeout 60 "$T/ssh-ramdisk.sh" id > "$sshlog" 2>&1; do
+      tries=$((tries + 1))
+      # Every 5 min, say where it is: the ramdisk normally answers within ~10 min.
+      if [ $((tries % 10)) = 0 ] || [ "$tries" -ge 60 ]; then sshrd_status "$sshlog"; fi
+      [ "$tries" -lt 60 ] || die "the SSH ramdisk did not answer in 30 min (see above and docs/TROUBLESHOOTING.md)"
       sleep 30
     done
   fi
   dry "$T/ssh-ramdisk.sh" "$GIGALOCKER_SH"
   dry timeout 1800 "$T/ssh-ramdisk.sh" '/usr/bin/mount_filesystems; /sbin/mount'
-  dry sudo "$VC" cfw install -l "$VSETUP_DEVICES" "$NAME" --work-parent /var/tmp --keep-artifacts
+  dry sudo "$VC" cfw install -l "$VSETUP_DEVICES" "$NAME" --work-parent "$cfw_work_parent" --keep-artifacts
   dry "$T/ssh-ramdisk.sh" 'sync; /sbin/umount /mnt2; /sbin/umount /mnt6; /sbin/umount /mnt1; sync'
   dry "$T/dfu-stop.sh" "$VM"     # the flip below edits Disk.img: no VM may have it open
   dry "$VC" cfw flip-snapshot "$VM/Disk.img"
@@ -324,7 +501,9 @@ do_cfw() {
 
 step sanity   do_sanity
 step bundle   do_bundle
+bind_vm_ecid
 step firmware do_firmware
+step gpu-driver do_gpu_driver
 step prepare  do_prepare
 # A failed patch leaves the tree part patched: prepare runs again before the next patch.
 if ! done_step patch && done_step prepare && [ -e "$VM/.patch-started" ]; then
@@ -341,9 +520,9 @@ step cfw      do_cfw
 # The only place a VM is started: once (twice when the scale needs the guest's device tree
 # changed, after vphoned has shut the guest down), in the background, for THIS VM alone.
 # vphoned answers slowly while the first boot migrates (30 s and more): long timeouts throughout.
-vrpc() { CID=$CID VPHONED_TIMEOUT=120 "$T/vphoned.sh" POST /v1/rpc "$1"; }
+vrpc() { CID=$CID VPHONED_TIMEOUT=${2:-120} timeout "${2:-120}" "$T/vphoned.sh" POST /v1/rpc "$1"; }
 vphoned_up() {
-  CID=$CID VPHONED_TIMEOUT=120 timeout 150 "$T/vphoned.sh" GET /v1/health 2>/dev/null | grep -q '"status":"ok"'
+  CID=$CID VPHONED_TIMEOUT=120 timeout "${1:-150}" "$T/vphoned.sh" GET /v1/health 2>/dev/null | grep -q '"status":"ok"'
 }
 # The VM this script started, by the pid it recorded: still this VM's QEMU (it has this VM's
 # Disk.img open) after a re-run. One known pid is checked; no process is searched for.
@@ -356,24 +535,56 @@ running_vm() {
     QEMU_PID=$pid
 }
 boot_vm() {
+  local deadline=$((SECONDS + VPHONE_FIRST_BOOT_TIMEOUT)) remaining
   if running_vm; then
     log "  this VM is already running (QEMU pid $QEMU_PID): waiting for vphoned"
   else
-    GFX=${GFX:-1} WINDOW=${WINDOW:-1} CID=$CID "$QEMU_RUN" "$VM" > "$VM/serial.log" 2>&1 &
+    local qmp_socket=${VPHONE_FIRST_BOOT_QMP:-}
+    local -a qmp_args=()
+    if [ -n "$qmp_socket" ]; then
+      qmp_args=(-qmp "unix:$qmp_socket,server=on,wait=off")
+    fi
+    GFX=${GFX:-1} WINDOW=${WINDOW:-1} CID=$CID "$QEMU_RUN" "$VM" "${qmp_args[@]}" > "$VM/serial.log" 2>&1 &
     QEMU_PID=$!
     printf '%s\n' "$QEMU_PID" > "$QEMU_PIDFILE"
     log "  QEMU output → $VM/serial.log; waiting for vphoned"
   fi
-  until vphoned_up; do
-    [ -d "/proc/$QEMU_PID" ] || die "QEMU exited; see $VM/serial.log"
-    sleep 10; printf '.' >&2
+  while true; do
+    remaining=$((deadline - SECONDS))
+    [ "$remaining" -gt 0 ] || die "vphoned did not become ready before the boot timeout; see $VM/serial.log"
+    vphoned_up "$((remaining < 150 ? remaining : 150))" && break
+    qemu_alive || { echo >&2; qemu_exit_report; die "QEMU exited; see $VM/serial.log"; }
+    remaining=$((deadline - SECONDS))
+    [ "$remaining" -gt 0 ] || die "vphoned did not become ready before the boot timeout; see $VM/serial.log"
+    sleep "$((remaining < 10 ? remaining : 10))"; printf '.' >&2
   done
   echo >&2
+}
+# A QEMU whose window closed can linger as <defunct> (state Z) while a GPU thread is stuck in
+# the kernel: count that as exited.
+qemu_alive() {
+  local state
+  state=$(awk '/^State:/ { print $2 }' "/proc/$QEMU_PID/status" 2>/dev/null) || return 1
+  [ -n "$state" ] && [ "$state" != Z ] && [ "$state" != X ]
+}
+qemu_exit_report() {
+  warn "QEMU (pid $QEMU_PID) is gone. The last lines it printed:"
+  grep -v -E '^\s*$' "$VM/serial.log" 2>/dev/null | tail -5 | sed 's/^/      /' >&2
+  if journalctl -k --since '-6h' 2>/dev/null | grep -q -i -E "out of memory.*qemu|oom-kill.*qemu"; then
+    warn "the kernel's out-of-memory killer stopped QEMU: the VM needs 8 GB of RAM plus room for the host"
+    warn "(close other programs, then re-run)"
+  else
+    warn "if nothing above says why, check: journalctl -k | grep -i -E 'oom|qemu|segfault'; coredumpctl list"
+  fi
 }
 # Waits for the VM's QEMU to exit (after vphoned shut the guest down); it need not be this
 # shell's child, so its /proc entry is watched.
 wait_vm_exit() {
-  while [ -d "/proc/$QEMU_PID" ]; do sleep 2; done
+  local deadline=$((SECONDS + VPHONE_SHUTDOWN_TIMEOUT))
+  while qemu_alive; do
+    [ "$SECONDS" -lt "$deadline" ] || die "QEMU did not exit before the shutdown timeout; see $VM/serial.log"
+    sleep 2
+  done
 }
 unlock_vm() {
   local i
@@ -388,31 +599,71 @@ do_first_boot() {
   if [ "$DRY" = 1 ]; then
     dry env GFX="${GFX:-1}" WINDOW="${WINDOW:-1}" CID="$CID" "$QEMU_RUN" "$VM"
     dry "$T/vphoned.sh" POST /v1/rpc '{"method":"setup.status",...}'   # until data_migration_done
+    [ -z "${VPHONE_FIRST_BOOT_CHECK:-}" ] || dry "$VPHONE_FIRST_BOOT_CHECK" "$VM" "$CID"
     dry "$T/vphoned.sh" POST /v1/rpc '{"method":"setup.skip","params":{"force":true},"id":1}'
     dry python3 "$T/auto-lock-never.py" "$VM" "$CID"
-    [ "$SCALE" = 3 ] || dry python3 "$T/guest-dt-scale.py" "$CID" "$SCALE"
+    [ "$SCALE" = 3 ] || dry python3 "$T/guest-dt-scale.py" "$CID" "$SCALE" --json --wait-screen 120
+    [ "$TRIM" = 0 ] || dry python3 "$T/service-profile.py" "$CID" trimmed
     return 0
   fi
   log "  the first boot migrates iOS's data behind an Apple logo and progress bar (20+ min)"
   boot_vm
-  until vrpc '{"method":"setup.status","params":{},"id":1}' 2>/dev/null |
-      grep -q '"data_migration_done":true'; do
-    sleep 30; printf '.' >&2
+  local limit=$VPHONE_MIGRATION_TIMEOUT remaining
+  [ "$limit" -gt 0 ] || limit=$((100 * 24 * 3600))   # 0: no limit
+  local deadline=$((SECONDS + limit))
+  while true; do
+    remaining=$((deadline - SECONDS))
+    [ "$remaining" -gt 0 ] || die "first-boot migration timed out; see $VM/serial.log"
+    vrpc '{"method":"setup.status","params":{},"id":1}' "$((remaining < 120 ? remaining : 120))" 2>/dev/null |
+      grep -q '"data_migration_done":true' && break
+    qemu_alive || { qemu_exit_report; die "QEMU exited during migration; see $VM/serial.log"; }
+    remaining=$((deadline - SECONDS))
+    [ "$remaining" -gt 0 ] || die "first-boot migration timed out; see $VM/serial.log"
+    sleep "$((remaining < 30 ? remaining : 30))"; printf '.' >&2
   done
   echo >&2
+  if [ -n "${VPHONE_FIRST_BOOT_CHECK:-}" ]; then
+    "$VPHONE_FIRST_BOOT_CHECK" "$VM" "$CID" ||
+      die "first-boot caller check failed; setup changes were not applied"
+  fi
   vrpc '{"method":"setup.skip","params":{"force":true},"id":1}'; echo
   unlock_vm
   python3 "$T/auto-lock-never.py" "$VM" "$CID"
+  local restart=0
   if [ "$SCALE" != 3 ]; then
-    # iOS 27 also takes the scale from the guest's device tree: set it, then restart the guest
-    # (vphoned shuts it down; QEMU exits by itself) so the new scale applies.
-    python3 "$T/guest-dt-scale.py" "$CID" "$SCALE"
-    log "  restarting the guest for the ${SCALE}x screen"
+    # A matching tree can belong to an interrupted run whose running UI still
+    # uses the old scale. The helper verifies both before omitting the restart.
+    local scale_result
+    scale_result=$(python3 "$T/guest-dt-scale.py" "$CID" "$SCALE" --json --wait-screen 120)
+    restart=$(printf '%s' "$scale_result" | python3 -c '
+import json, sys
+result = json.load(sys.stdin)
+if (not isinstance(result, dict)
+        or type(result.get("changed")) is not bool
+        or type(result.get("restart_required")) is not bool
+        or type(result.get("scale")) is not int
+        or result["scale"] != int(sys.argv[1])
+        or (result["changed"] and not result["restart_required"])):
+    sys.exit("invalid guest device-tree scale result")
+print(int(result["restart_required"]))
+' "$SCALE")
+  fi
+  if [ "$TRIM" = 1 ]; then
+    # Takes effect at the next boot, the same restart.
+    python3 "$T/service-profile.py" "$CID" trimmed ||
+      warn "the trimmed profile was not fully applied (see above); the VM works without it"
+    restart=1
+  fi
+  if [ "$restart" = 1 ]; then
+    log "  restarting the guest so the changes apply"
     vrpc '{"method":"system.shutdown","params":{"force":true},"id":1}'; echo
     wait_vm_exit
     boot_vm
     unlock_vm
     if [ "$SCALE" = 1 ]; then python3 "$T/guest-1x-logo.py" "$CID"; fi
+  fi
+  if [ "$TRIM" = 1 ]; then
+    log "  trimmed: this first boot is busy for about 10 minutes while widgets settle"
   fi
 }
 step booted do_first_boot
@@ -421,6 +672,6 @@ if [ "$DRY" = 1 ]; then
   log "Dry run complete — no command executed."
 else
   log "VM '$NAME' is up and unlocked (Auto-Lock: Never). Later:"
-  log "  start:  GFX=1 WINDOW=1 CID=$CID $QEMU_RUN $VM"
-  log "  stop:   CID=$CID $T/vphoned.sh POST /v1/rpc '{\"method\":\"system.shutdown\",\"params\":{\"force\":true},\"id\":1}'"
+  log "  start:  ./setup/start-vm.sh $NAME"
+  log "  stop:   ./setup/start-vm.sh --stop $NAME   (or close its window)"
 fi

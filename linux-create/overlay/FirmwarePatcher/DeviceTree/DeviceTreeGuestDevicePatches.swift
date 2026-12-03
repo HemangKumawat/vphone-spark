@@ -63,6 +63,7 @@ extension DeviceTreePatcher {
     static let iPadIdentityPatch = "devicetree-cfw-ipad_identity"
     static let iPadAudioPatch = "devicetree-cfw-ipad_audio"
     static let tvAppArchitecturePatch = "devicetree-cfw-tv_app_architecture"
+    static let homeViewTouchPatch = "devicetree-cfw-homeview_touch"
     static let homePodProductPatch = "devicetree-cfw-homepod_product"
     static let watchPresentationPatch = "devicetree-cfw-watch_presentation"
     static let watchDriverKitPatch = "devicetree-cfw-watch_driverkit"
@@ -169,13 +170,21 @@ extension DeviceTreePatcher {
         // value rather than the virtual phone's architecture; this edit is TV
         // presentation only and must not change existing phone or pad output.
         if let idiom = value(sourceProduct, "artwork-device-idiom"),
-           String(decoding: idiom.prefix { $0 != 0 }, as: UTF8.self) == "tv"
+           ["tv", "home"].contains(String(decoding: idiom.prefix { $0 != 0 }, as: UTF8.self))
         {
             guard let architecture = value(sourceProduct, "app-macho-architecture"), !architecture.isEmpty else {
                 throw PatcherError.patchSiteNotFound("DeviceTree: the TV board's tree has no concrete app-macho-architecture")
             }
             edits.append(GuestEdit(nodePath: product, property: "app-macho-architecture",
                                    action: .set(architecture), patchID: tvAppArchitecturePatch))
+        }
+
+        // HomeView's physical SPI touch controller is not present in the VM.
+        // Keep USB touch and start driverkitd for its HID dext, as on watchOS.
+        if let model = value(source, "model"),
+           ["HomeAccessory17,1", "HomeAccessory17,2"].contains(String(decoding: model.prefix { $0 != 0 }, as: UTF8.self)) {
+            edits.append(GuestEdit(nodePath: product, property: "supports-driverkit",
+                                   action: .set(Data([1, 0, 0, 0])), patchID: homeViewTouchPatch))
         }
 
         // B520's accessory identity is independent of its artwork idiom,
@@ -393,6 +402,124 @@ extension DeviceTreePatcher {
         return (nil, value)
     }
 
+    // MARK: - Foldable product identity
+
+    /// The 20-byte product token of a foldable board's own tree. CoreMotion
+    /// selects its motion capabilities from this token — the hinge-angle
+    /// manager among them — and the frameworks' `isV68` checks key on it; the
+    /// VM platform's token selects none. Accept a retained donor IM4P or its
+    /// decoded flat payload, never a token invented from the product name.
+    public static func foldableProductID(from data: Data) throws -> Data {
+        let payload: Data
+        if let im4p = try? IM4P(data) {
+            guard im4p.fourcc == "dtre", !im4p.isEncrypted else {
+                throw PatcherError.invalidFormat("Foldable product: expected an unencrypted dtre IM4P")
+            }
+            payload = try im4p.payload()
+        } else {
+            payload = data
+        }
+        let parser = DeviceTreePatcher(data: payload, verbose: false)
+        return try foldableProductID(from: parser.parsePayload(payload))
+    }
+
+    static func foldableProductID(from source: DTNode) throws -> Data {
+        let subtypes = rootSubtypes(of: source)
+        guard subtypes.count == 1,
+              CustomFirmwarePostRestoreDeviceTree.foldableVMSubtypes.keys.contains(subtypes[0])
+        else {
+            throw PatcherError.invalidFormat(
+                "Foldable product: expected a foldable board tree, not \(subtypes.isEmpty ? "no sub-type" : subtypes.joined(separator: ", "))",
+            )
+        }
+        let product = try child(of: source, named: "product")
+        let properties = product.properties.filter { $0.name == "product-id" }
+        guard properties.count == 1, let property = properties.first,
+              property.flags == 0, property.value.count == 20
+        else {
+            throw PatcherError.invalidFormat("Foldable product: donor product-id must be one concrete 20-byte value")
+        }
+        return property.value
+    }
+
+    /// Replace the installed tree's product token with the foldable board's
+    /// own. The installed tree must itself be a foldable guest — the board's
+    /// own sub-type or the VM value the sub-type repair writes — so a
+    /// foldable board's token never reaches another guest. A tree that
+    /// already carries the token, or is not a foldable guest, comes back
+    /// unchanged.
+    static func presentFoldableProductID(in root: DTNode, from source: DTNode) throws -> (before: Data?, after: Data)? {
+        let subtypes = rootSubtypes(of: root)
+        guard subtypes.count == 1,
+              CustomFirmwarePostRestoreDeviceTree.foldableSubtypes.contains(subtypes[0])
+        else { return nil }
+        let value = try foldableProductID(from: source)
+        let product = try child(of: root, named: "product")
+        guard product.properties.filter({ $0.name == "product-id" }).count <= 1 else {
+            throw PatcherError.invalidFormat("Foldable product: installed product-id is duplicated")
+        }
+        if let existing = product.properties.first(where: { $0.name == "product-id" }) {
+            guard existing.value != value || existing.flags != 0 else { return nil }
+            let before = existing.value
+            existing.value = value
+            existing.flags = 0
+            return (before, value)
+        }
+        product.properties.append(DTProperty(name: "product-id", flags: 0, value: value, valueOffset: 0))
+        return (nil, value)
+    }
+
+    /// Give a foldable guest's `/product` the board's panel nodes.
+    ///
+    /// A foldable board describes each panel in a `/product` child carrying
+    /// `surface-type` (V68AP: `display0` the cover, `display1` the inner
+    /// panel): rotation, scale, corner radii, chrome and framebuffer
+    /// identifiers, camera and button geometry. MobileGestalt counts those
+    /// children for `MGGetLogicalDeviceDisplayCount` and reads them into
+    /// `DisplayExtendedProperties`, which QuartzCore hands each hardware
+    /// display as its `extendedProperties`. vphone600 has no such child, so
+    /// the guest reports one display and no properties. Each node is copied
+    /// with every property, `AAPL,phandle` renumbered above the tree's
+    /// highest, and they go first under `/product` in the board's order. Like
+    /// the product token, they reach only a foldable guest. Returns the added
+    /// nodes serialized, empty when the tree already has panel nodes or is
+    /// not a foldable guest.
+    static func presentFoldableDisplays(in root: DTNode, from source: DTNode) throws -> [Data] {
+        let subtypes = rootSubtypes(of: root)
+        guard subtypes.count == 1,
+              CustomFirmwarePostRestoreDeviceTree.foldableSubtypes.contains(subtypes[0])
+        else { return [] }
+        func isPanel(_ node: DTNode) -> Bool {
+            node.properties.contains { $0.name == "surface-type" }
+        }
+        let panels = try child(of: source, named: "product").children.filter(isPanel)
+        guard panels.count >= 2 else {
+            throw PatcherError.invalidFormat("Foldable displays: the board's /product has \(panels.count) panel nodes, not two")
+        }
+        let product = try child(of: root, named: "product")
+        guard !product.children.contains(where: isPanel) else { return [] }
+        var phandle = maximumPhandle(in: root)
+        let nodes = panels.map { panel in
+            phandle += 1
+            let number = phandle
+            let node = DTNode()
+            node.properties = panel.properties.map { property in
+                let value = property.name == "AAPL,phandle"
+                    ? withUnsafeBytes(of: number.littleEndian) { Data($0) } : property.value
+                return DTProperty(name: property.name, flags: property.flags, value: value, valueOffset: 0)
+            }
+            return node
+        }
+        product.children.insert(contentsOf: nodes, at: 0)
+        return nodes.map(serialize)
+    }
+
+    private static func rootSubtypes(of node: DTNode) -> [String] {
+        node.properties
+            .filter { $0.name == "target-sub-type" }
+            .compactMap { String(data: $0.value.prefix { $0 != 0 }, encoding: .utf8) }
+    }
+
     /// What `presentBoardAudio` changed: the audio node's serialized bytes
     /// before and after, empty when there was no node.
     struct BoardAudioChange {
@@ -487,9 +614,19 @@ extension DeviceTreePatcher {
     /// black while the guest renders). The panel the VM has is display 0,
     /// whose geometry the board's own `display-index` 0 node describes.
     ///
+    /// A foldable guest's tree (the board's own sub-type, or the VM one the
+    /// sub-type repair writes) keeps its panels: vphone-cli 2.14's fold
+    /// patches (`preboot-cfw-devicetree_foldable_displays`,
+    /// `system-springboard-cfw-fold_display`) need the inner panel's node,
+    /// and with the foldable product identity SpringBoard expects two panels.
+    ///
     /// Returns the serialized removed nodes, or nil when the tree has no
-    /// secondary display.
+    /// secondary display or is a foldable guest's.
     static func removeSecondaryDisplays(from root: DTNode) -> Data? {
+        let subtypes = rootSubtypes(of: root)
+        if subtypes.contains(where: CustomFirmwarePostRestoreDeviceTree.foldableSubtypes.contains) {
+            return nil
+        }
         var removed: [Data] = []
 
         func isSecondaryDisplay(_ node: DTNode) -> Bool {
@@ -589,6 +726,24 @@ extension DeviceTreePatcher {
         "ringer-button-location", "camera-button-location", "supports-camera-button",
     ]
 
+    /// The `/product` property that tells vphoned the board has an Always On
+    /// display. MobileGestalt reads nothing by this name.
+    ///
+    /// MobileGestalt answers the Always On display from the board's
+    /// `/arm-io/disp0` `always-on-time`, and that one property answers three
+    /// questions yes: DeviceSupportsAlwaysOnDisplay, DeviceSupportsAlwaysOnTime
+    /// and DeviceSupportsAlwaysOnDisplayFlipbook. The flipbook is the panel
+    /// controller (DCP) replaying prerendered frames; CoreBrightness asks the
+    /// DCP for it in backboardd, which this VM's paravirtual panel cannot
+    /// answer, so a guest whose tree carries `always-on-time` loses backboardd
+    /// at every boot and launchd restarts it into the device recovery
+    /// environment (iPhone18,1 27.0.1). Without the flipbook, BacklightServices
+    /// renders the always-on Lock Screen itself (BLSHPseudoFlipbook), which
+    /// works here; so the tree only marks the board, and vphoned answers the
+    /// first two questions yes in the MobileGestalt cache
+    /// (`GuestMobileGestaltCache.presentAlwaysOnDisplayOnStartup`).
+    static let alwaysOnDisplayMarker = "vphone-always-on-display"
+
     /// `/buttons` properties taken from the board when they are placeholders.
     /// `function-button_ringeren` is what MobileGestalt reads for the Action
     /// Button. vphone600's `/buttons` has no `compatible`, so no button driver
@@ -605,7 +760,8 @@ extension DeviceTreePatcher {
 
     /// Give an iPhone guest's `/product` and `/buttons` the board's values for
     /// `iPhoneProductProperties`, `iPhoneAddedProductProperties` and
-    /// `iPhoneButtonProperties`.
+    /// `iPhoneButtonProperties`, and `alwaysOnDisplayMarker` when the board has
+    /// an Always On display.
     ///
     /// A listed property is copied only when the guest's is a placeholder (or,
     /// for the added ones, missing) and the board's is a real value, so a tree
@@ -636,6 +792,15 @@ extension DeviceTreePatcher {
         fill(iPhoneProductProperties, node: "product", add: false)
         fill(iPhoneAddedProductProperties, node: "product", add: true)
         fill(iPhoneButtonProperties, node: "buttons", add: false)
+        if let display = optionalChild(of: source, named: "arm-io").flatMap({ optionalChild(of: $0, named: "disp0") }),
+           display.properties.contains(where: { $0.name == "always-on-time" && $0.flags & placeholderFlag == 0 }),
+           let product = optionalChild(of: root, named: "product"),
+           !product.properties.contains(where: { $0.name == alwaysOnDisplayMarker })
+        {
+            let value = Data([1, 0, 0, 0])
+            product.properties.append(DTProperty(name: alwaysOnDisplayMarker, flags: 0, value: value, valueOffset: 0))
+            changes.append(PhoneProductChange(path: "product/\(alwaysOnDisplayMarker)", before: nil, after: value))
+        }
         return changes
     }
 

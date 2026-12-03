@@ -66,6 +66,51 @@ public enum CustomFirmwarePostRestoreDeviceTree {
 
     // MARK: - File-level patching
 
+    @discardableResult
+    public static func enableVirtualUSBDriverKit(at url: URL, dryRun: Bool = false, verbose: Bool = true) throws -> Outcome {
+        try rewrite(at: url, dryRun: dryRun, verbose: verbose) { blob in
+            let (output, changes, delta) = try withVirtualUSBDriverKit(blob)
+            return (output, changes, blob.count + delta)
+        }
+    }
+
+    public static func withVirtualUSBDriverKit(_ blob: Data) throws -> (Data, [Change], Int) {
+        let root = try parseTree(blob, label: "DT")
+        guard let change = try DeviceTreePatcher.enableVirtualUSBDriverKit(in: root) else { return (blob, [], 0) }
+        let record = Change(property: "product/supports-driverkit", before: change.before?.hex ?? "absent", after: change.after.hex)
+        return (serializeNode(root), [record], change.delta)
+    }
+
+    @discardableResult
+    public static func presentIOS16EphemeralStorage(at url: URL, dryRun: Bool = false) throws -> Outcome {
+        try rewrite(at: url, dryRun: dryRun, verbose: true) { blob in
+            let (result, changes) = try withIOS16EphemeralStorage(blob)
+            return (result, changes, blob.count)
+        }
+    }
+
+    /// Native XNU hw.ephemeral_storage and the corresponding MobileGestalt
+    /// product answer, for an explicitly selected fresh, keybag-less lab.
+    /// Existing slots only: no topology, size, root identity or disk edit.
+    public static func withIOS16EphemeralStorage(_ blob: Data) throws -> (Data, [Change]) {
+        let root = try parseTree(blob, label: "DT")
+        var changes: [Change] = []
+        for (nodeName, propertyName) in [("chosen", "ephemeral-storage"), ("product", "ephemeral-data-mode")] {
+            let nodes = root.children.filter { child in
+                child.properties.contains { $0.name == "name" && String(decoding: $0.value.prefix(while: { $0 != 0 }), as: UTF8.self) == nodeName }
+            }
+            guard nodes.count == 1, let property = nodes.first?.properties.first(where: { $0.name == propertyName }),
+                  (nodeName == "chosen" ? [4] : [4, 8]).contains(property.value.count),
+                  property.value.dropFirst().allSatisfy({ $0 == 0 }), property.value.first.map({ $0 <= 1 }) == true
+            else { throw PatcherError.patchVerificationFailed("iOS 16 ephemeral storage: unknown \(nodeName)/\(propertyName) slot") }
+            if property.value.first == 0 {
+                property.value[0] = 1
+                changes.append(Change(property: "\(nodeName)/\(propertyName)", before: "0", after: "1"))
+            }
+        }
+        return (changes.isEmpty ? blob : serializeNode(root), changes)
+    }
+
     /// Patch a `devicetree.img4` (preferred) or bare `devicetree.im4p` in place.
     @discardableResult
     public static func patch(
@@ -471,6 +516,45 @@ public enum CustomFirmwarePostRestoreDeviceTree {
                 change.before == nil ? 40 : 0)
     }
 
+    /// Native 23O247 MobileGestalt table entry 0x90532c43 is virtual (flags=1),
+    /// and wakeboardd maps it to its existing V201HMD/IOMobileFramebuffer path.
+    /// The generic vphone token instead resolves to 0xe474c033, which that
+    /// daemon rejects. Keep the native board name and all hardware properties.
+    public static let visionOSVirtualProductID = Data(base64Encoded: "Z/7NpsIWJyzM76tqwMpW0t8Ep6E=")!
+
+    @discardableResult
+    public static func presentVisionOSVirtualProduct(at url: URL, dryRun: Bool = false, verbose: Bool = true) throws -> Outcome {
+        try rewrite(at: url, dryRun: dryRun, verbose: verbose) { blob in
+            let (newBlob, changes) = try withVisionOSVirtualProduct(blob)
+            return (newBlob, changes, blob.count)
+        }
+    }
+
+    public static func withVisionOSVirtualProduct(_ blob: Data) throws -> (Data, [Change]) {
+        let root = try parseTree(blob, label: "visionOS DT")
+        let models = root.properties.filter { $0.name == "model" }
+        guard models.count == 1, let model = models.first, model.flags == 0,
+              cString(model.value) == "RealityDevice14,1",
+              root.children.filter({ nodeName($0) == "product" }).count == 1,
+              let product = root.children.first(where: { nodeName($0) == "product" }) else {
+            throw PatcherError.invalidFormat("visionOS virtual product requires RealityDevice14,1 and one product node")
+        }
+        let properties = product.properties.filter { $0.name == "product-id" }
+        let generic = Data(base64Encoded: "UT13EFwE1E/xcpFIvIZC6UYOjpc=")!
+        guard properties.count == 1, let value = properties.first, value.flags == 0,
+              value.value == generic || value.value == visionOSVirtualProductID else {
+            throw PatcherError.invalidFormat("visionOS virtual product requires the concrete known VM product token")
+        }
+        guard value.value != visionOSVirtualProductID else { return (blob, []) }
+        let before = value.value
+        value.value = visionOSVirtualProductID
+        let output = serializeNode(root)
+        guard output.count == blob.count else {
+            throw PatcherError.patchVerificationFailed("visionOS virtual product changed device-tree size")
+        }
+        return (output, [Change(property: "product/product-id", before: before.hex, after: value.value.hex)])
+    }
+
     /// `blob` without `/product/haptics`, through
     /// `DeviceTreePatcher.removeHaptics(from:)`, which fw patch uses for every
     /// new guest. Returns the size change with the changes, as `withBoardAudio`
@@ -514,6 +598,132 @@ public enum CustomFirmwarePostRestoreDeviceTree {
         }
         let delta = removed.reduce(0) { $0 - 36 - align4($1.value.count) }
         return (serializeNode(root), records, delta)
+    }
+
+    /// Apple's own VM sub-types for foldable boards, by the board's
+    /// `target-sub-type`. SpringBoardFoundation's `SBFDevicePoseProvider`
+    /// marks the device a VM when MobileGestalt's `TargetSubType` is the VM
+    /// value, and `SBFDisplayContentModeResolver` then restores the fold pose
+    /// ("Restore pose on VM") instead of waiting for hinge hardware.
+    public static let foldableVMSubtypes = ["V68AP": "V68VM2025"]
+
+    /// Every sub-type that marks a tree a foldable board's: the board's own
+    /// values and their VM replacements.
+    public static var foldableSubtypes: Set<String> {
+        Set(foldableVMSubtypes.keys).union(foldableVMSubtypes.values)
+    }
+
+    /// `blob` with its root `target-sub-type` replaced by the board's VM
+    /// sub-type. A tree whose sub-type has none, or already has it, comes back
+    /// unchanged.
+    public static func withFoldableVMSubtype(_ blob: Data) throws -> (Data, [Change], Int) {
+        let root = try parseTree(blob, label: "DT")
+        guard let property = root.properties.first(where: { $0.name == "target-sub-type" }) else {
+            return (blob, [], 0)
+        }
+        let before = String(decoding: property.value.prefix { $0 != 0 }, as: UTF8.self)
+        guard let vm = foldableVMSubtypes[before] else { return (blob, [], 0) }
+        let value = Data(vm.utf8) + [0]
+        let delta = align4(value.count) - align4(property.value.count)
+        property.value = value
+        property.flags = 0
+        return (serializeNode(root), [Change(property: "target-sub-type", before: before, after: vm)], delta)
+    }
+
+    /// Give a foldable guest's `devicetree.img4` (or bare `.im4p`) the board's
+    /// VM sub-type, in place. See `withFoldableVMSubtype`.
+    @discardableResult
+    public static func presentFoldableVMSubtype(
+        at url: URL,
+        dryRun: Bool = false,
+        verbose: Bool = true,
+    ) throws -> Outcome {
+        try rewrite(at: url, dryRun: dryRun, verbose: verbose) { blob in
+            let (newBlob, changes, delta) = try withFoldableVMSubtype(blob)
+            return (newBlob, changes, blob.count + delta)
+        }
+    }
+
+    /// `blob` with `/product/product-id` taken from the foldable board's own
+    /// flat tree `board`, through `DeviceTreePatcher.presentFoldableProductID`.
+    /// Returns the size change with the changes, as `withHomePodAudioProduct`
+    /// does. A tree that is not a foldable guest, or already carries the
+    /// board's token, comes back unchanged.
+    public static func withFoldableProductId(_ blob: Data, board: Data) throws -> (Data, [Change], Int) {
+        let root = try parseTree(blob, label: "DT")
+        let source = try parseTree(board, label: "foldable board DT")
+        guard let change = try DeviceTreePatcher.presentFoldableProductID(in: root, from: source) else {
+            return (blob, [], 0)
+        }
+        let record = Change(property: "product/product-id", before: change.before?.hex ?? "absent", after: change.after.hex)
+        let delta = align4(change.after.count) - (change.before.map { align4($0.count) } ?? -36)
+        return (serializeNode(root), [record], delta)
+    }
+
+    /// Give a foldable guest's `devicetree.img4` (or bare `.im4p`) the board's
+    /// own product token, in place. See `withFoldableProductId`.
+    @discardableResult
+    public static func presentFoldableProductId(
+        at url: URL,
+        board boardURL: URL,
+        dryRun: Bool = false,
+        verbose: Bool = true,
+    ) throws -> Outcome {
+        let boardData: Data
+        do {
+            boardData = try Data(contentsOf: boardURL)
+        } catch {
+            throw PatcherError.fileNotFound(boardURL.path)
+        }
+        let board = try openDeviceTree(boardData, path: boardURL.path).blob
+        return try rewrite(at: url, dryRun: dryRun, verbose: verbose) { blob in
+            let (newBlob, changes, delta) = try withFoldableProductId(blob, board: board)
+            return (newBlob, changes, blob.count + delta)
+        }
+    }
+
+    /// `blob` with the foldable board's panel nodes under `/product`, taken
+    /// from its flat tree `board` through
+    /// `DeviceTreePatcher.presentFoldableDisplays`. Returns the size change
+    /// with the changes: each added node's serialized bytes. A tree that is
+    /// not a foldable guest, or already has panel nodes, comes back unchanged.
+    public static func withFoldableDisplays(_ blob: Data, board: Data) throws -> (Data, [Change], Int) {
+        let root = try parseTree(blob, label: "DT")
+        let source = try parseTree(board, label: "foldable board DT")
+        let nodes = try DeviceTreePatcher.presentFoldableDisplays(in: root, from: source)
+        guard !nodes.isEmpty else { return (blob, [], 0) }
+        let records = nodes.map { node in
+            var name = "?"
+            if let (parsed, _) = try? parseNode(node, at: 0),
+               let property = parsed.properties.first(where: { $0.name == "name" })
+            {
+                name = String(decoding: property.value.prefix { $0 != 0 }, as: UTF8.self)
+            }
+            return Change(property: "product/\(name)", before: "absent", after: "\(node.count)B")
+        }
+        return (serializeNode(root), records, nodes.reduce(0) { $0 + $1.count })
+    }
+
+    /// Give a foldable guest's `devicetree.img4` (or bare `.im4p`) the board's
+    /// panel nodes, in place. See `withFoldableDisplays`.
+    @discardableResult
+    public static func presentFoldableDisplays(
+        at url: URL,
+        board boardURL: URL,
+        dryRun: Bool = false,
+        verbose: Bool = true,
+    ) throws -> Outcome {
+        let boardData: Data
+        do {
+            boardData = try Data(contentsOf: boardURL)
+        } catch {
+            throw PatcherError.fileNotFound(boardURL.path)
+        }
+        let board = try openDeviceTree(boardData, path: boardURL.path).blob
+        return try rewrite(at: url, dryRun: dryRun, verbose: verbose) { blob in
+            let (newBlob, changes, delta) = try withFoldableDisplays(blob, board: board)
+            return (newBlob, changes, blob.count + delta)
+        }
     }
 
     /// The root of a flat tree that must fill `blob` exactly.

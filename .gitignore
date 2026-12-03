@@ -28,6 +28,7 @@ linux-create/Sources/
 /guest-resources
 /.build/
 /vphone-cli/
+/cpu-tree/
 /ipsws/
 /drivers/
 
@@ -37,6 +38,6 @@ setup/tmp/
 vphone-setup-work/
 opensshrd/
 sshramdisk/
-
-# Made by linux-create/sync-sources.sh for this host
-linux-create/Shims/libarchive/lib/libarchive.so
+# Made by linux-create/sync-sources.sh / build.sh for this host
+linux-create/Shims/libarchive/lib/
+__pycache__/

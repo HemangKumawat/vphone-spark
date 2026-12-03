@@ -8,8 +8,10 @@
 # (AVPBooter.vresearch1.bin, AVPSEPBooter.vresearch1.bin), plus a file
 # "ecid" with the machine's ECID in hex (from its machineIdentifier).
 #
-# Env: QEMU, SMP (AP cores, default 8), MEM (default 8G), GFX=1 to attach the
-#      reims-vgpu paravirtual GPU, WINDOW=1 for its own window, LOG (-D file),
+# Env: QEMU, ACCEL (tcg, or kvm on an Apple Silicon host), SMP (AP cores, default 8),
+#      MEM (default 8G), GFX=1 to attach the
+#      reims-vgpu paravirtual GPU, WINDOW=1 for its own window (with a button bar;
+#      TOOLBAR=0 for none), REIMS_VGPU_WINDOW_CONTROL to override its control socket, LOG (-D file),
 #      DFLAGS (-d flags), TRACE (-trace pattern), GDB=<port> to wait for gdb,
 #      CID (vsock context ID, default 3; unique per running VM; 0 = no vsock),
 #      VSOCK (uds | vhost: vsock datapath, see below), VSOCK_DIR (uds sockets).
@@ -40,18 +42,35 @@ machine="vresearch101,ecid=$ecid,sep-rom=$VM/$seprom_name"
 # expansion: the default 1 GiB filled every ~3.5 minutes (14 full flushes in 49 minutes), and every
 # flush retranslates everything the guest runs next. Default 2048 on x86-64, its TCG backend's cap
 # (qemu tcg/i386/tcg-target.h); 4096 on aarch64, whose backend has none (tcg/aarch64/tcg-target.h).
+# ACCEL=kvm: run the AP cores natively on an Apple Silicon host (Asahi/Omarchy-M) with the
+# linux-aurora-kvm kernel (docs/KVM.md); QEMU keeps the guest's GICs (kernel-irqchip=off).
 [ "$(uname -m)" = aarch64 ] && tb_default=4096 || tb_default=2048
+if [ "${ACCEL:-tcg}" = kvm ]; then
+  accel=(-accel kvm,kernel-irqchip=off)
+else
+  accel=(-accel "tcg,tb-size=${TB_SIZE:-$tb_default}")
+fi
+# A VM dir with a Disk.qcow2 (an overlay over Disk.img, `qemu-img create -f qcow2 -F raw -b ...`)
+# writes the guest's disk there and leaves Disk.img untouched: the firmware reads Disk.img
+# read-only (a qcow2 may be opened once only), and the root disk is the overlay.
+if [ -f "$VM/Disk.qcow2" ]; then
+  disk_pflash=(-drive "file=$VM/Disk.img,if=pflash,format=raw,readonly=on,file.locking=off")
+  disk_root=(-drive "file=$VM/Disk.qcow2,if=none,id=root-pci,format=qcow2")
+else
+  disk_pflash=(-drive "file=$VM/Disk.img,if=pflash,format=raw,file.locking=off")
+  disk_root=(-drive "file=$VM/Disk.img,if=none,id=root-pci,format=raw,file.locking=off")
+fi
 args=(
-  -accel "tcg,tb-size=${TB_SIZE:-$tb_default}"
+  "${accel[@]}"
   -smp "$SMP,maxcpus=$((SMP + 1))" -m "$MEM"
   -bios "$VM/$rom_name"
   # nvram.bin is Virtualization.framework aux storage: a 16 KiB header, then
   # the firmware store (HUFA) AVPBooter reads through the backdoor device
   -drive "file=$VM/nvram.bin,if=pflash,format=raw,offset=16384,file.locking=off"
-  -drive "file=$VM/Disk.img,if=pflash,format=raw,file.locking=off"
+  "${disk_pflash[@]}"
   # The firmware backdoor reads this disk during boot; XNU also expects the
   # root APFS disk to be present as an Apple VirtIO PCI storage device.
-  -drive "file=$VM/Disk.img,if=none,id=root-pci,format=raw,file.locking=off"
+  "${disk_root[@]}"
   # Virtualization.framework also exposes the auxiliary storage as an "aux"
   # virtio-blk device; the RestoreOS builds its IONVRAM service from it. Like the pflash, it
   # starts past the 16 KiB aux-storage header: without the offset the restore writes the
@@ -79,20 +98,69 @@ if [ "${GFX:-0}" = 1 ]; then
   # screens per frame); at 448 the runtime aliases them instead.
   GFX_RES=${GFX_RES:-$(cat "$VM/gfx-res" 2>/dev/null || echo 1290x2796)}
   machine+=",gfx-device=apple-gfx-mmio,memory-backend=ram0,gfx-modes=${GFX_MODES:-$GFX_RES@60}"
-  # A shared file mapping aligned past the guest's 16 KiB pages: reims-vgpu's
-  # per-task processes map guest RAM in whole guest pages (memfd has no align)
-  args+=(-object "memory-backend-file,id=ram0,size=$MEM,mem-path=/dev/shm,share=on,align=2M"
+  # Older QEMU builds reject unknown device globals. Forward density only when
+  # the caller opts in and the selected QEMU supports pixels-per-inch.
+  if [ -n "${GFX_PPI:-}" ]; then
+    gfx_ppi=$(python3 - "${GFX_PPI}" <<'PY'
+import sys
+
+value = sys.argv[1]
+if not value.isascii() or not value.isdecimal():
+    sys.exit("run-vphone.sh: GFX_PPI must be an integer from 1 to 65535")
+digits = value.lstrip("0") or "0"
+if len(digits) > 5 or not 1 <= int(digits) <= 65535:
+    sys.exit("run-vphone.sh: GFX_PPI must be an integer from 1 to 65535")
+print(int(digits))
+PY
+    )
+    args+=(-global "apple-gfx-mmio.pixels-per-inch=$gfx_ppi")
+  fi
+  # On a 16 KiB-page host (Apple Silicon) the guest's pages are the host's, so the RAM can be a
+  # sealed memfd, which udmabuf takes: the GPU imports its pages as dma-bufs there, as Asahi's
+  # Vulkan driver imports no host pointer. Elsewhere it lives in /dev/shm.
+  if [ "$(getconf PAGESIZE)" -ge 16384 ]; then
+    ram_backend="memory-backend-memfd,id=ram0,size=$MEM,share=on,seal=on"
+  else
+    # A shared file mapping aligned past the guest's 16 KiB pages: reims-vgpu's
+    # per-task processes map guest RAM in whole guest pages (memfd has no align).
+    # The guest's RAM lives in /dev/shm (a tmpfs, by default half the host's RAM). If it fills
+    # up, the guest's next new page kills QEMU with SIGBUS and no message: check first.
+    need=$(numfmt --from=iec "$MEM") shm=$(( $(stat -f -c '%a * %S' /dev/shm) ))
+    if [ "$need" -gt "$shm" ]; then
+      echo "run-vphone.sh: /dev/shm has $(numfmt --to=iec "$shm") free, the guest's RAM needs $MEM." >&2
+      echo "  Free it up (other VMs, browsers), or enlarge it: sudo mount -o remount,size=12G /dev/shm" >&2
+      exit 1
+    fi
+    ram_backend="memory-backend-file,id=ram0,size=$MEM,mem-path=/dev/shm,share=on,align=2M"
+  fi
+  args+=(-object "$ram_backend"
          -global "apple-gfx-mmio.resolution=$GFX_RES"
          -global "apple-gfx-mmio.process-isolation=${GFX_ISOLATION:-on}")
   export REIMS_VGPU_WINDOW=${WINDOW:-0}
   export REIMS_VGPU_WINDOW_TITLE=${REIMS_VGPU_WINDOW_TITLE:-vphone-linux}
   # Every GPU task process must pick the same Vulkan device as QEMU (a task
-  # process left to the loader picked llvmpipe)
-  # (Fedora names NVIDIA's ICD per arch, Ubuntu and the .run installer do not).
-  for icd in /usr/share/vulkan/icd.d/nvidia_icd."$(uname -m)".json /usr/share/vulkan/icd.d/nvidia_icd.json \
-             /etc/vulkan/icd.d/nvidia_icd.json; do
-    [ -z "${VK_DRIVER_FILES:-}" ] && [ -f "$icd" ] && export VK_DRIVER_FILES=$icd
-  done
+  # process left to the loader picked llvmpipe). NVIDIA's manifest is nvidia_icd.<arch>.json on
+  # Fedora and nvidia_icd.json on Arch/Omarchy, Ubuntu and the .run installer.
+  if [ -z "${VK_DRIVER_FILES:-}" ]; then
+    for icd in /usr/share/vulkan/icd.d/nvidia_icd."$(uname -m)".json /usr/share/vulkan/icd.d/nvidia_icd.json \
+               /etc/vulkan/icd.d/nvidia_icd.json; do
+      [ -f "$icd" ] && { export VK_DRIVER_FILES=$icd; break; }
+    done
+  fi
+  if [ -z "${VK_DRIVER_FILES:-}" ] && grep -qi microsoft /proc/sys/kernel/osrelease 2>/dev/null; then
+    # WSL2 has no native Vulkan driver for the host GPU, only Mesa's dzn (Vulkan on D3D12),
+    # which cannot import guest RAM by pointer (VK_EXT_external_memory_host) and has no udmabuf
+    # fallback. lavapipe can: it renders on the CPU, slower but complete. Present goes through
+    # WSLg's Wayland/X server. Set VK_DRIVER_FILES to try another ICD. (A VM's virtio-gpu Venus
+    # lacks the same extension: there too, VK_DRIVER_FILES=.../lvp_icd.json.)
+    for icd in /usr/share/vulkan/icd.d/lvp_icd.json /usr/share/vulkan/icd.d/lvp_icd."$(uname -m)".json; do
+      [ -f "$icd" ] && { export VK_DRIVER_FILES=$icd; break; }
+    done
+    # lavapipe's rasterizer threads compete with the vCPUs, and WSL cannot keep QEMU on the
+    # performance cores (no /sys/devices/cpu_core): a guest starved of CPU trips iOS's first-boot
+    # watchdog ("datamigrator plugin SpringBoard.migrator hang"). Keep lavapipe to a few threads.
+    export LP_NUM_THREADS=${LP_NUM_THREADS:-4}
+  fi
   # A degradation reims-vgpu would die at (its DIES list) is recorded and relayed instead, so
   # one app's use of an unmodelled Metal corner costs an inexact frame, not the VM. The census
   # (census-<pid>.json) lists every kind met. REIMS_VGPU_CENSUS_DIR= (empty) restores deaths.
@@ -104,11 +172,15 @@ fi
 # VPHONE_TARGET_PAGE_BITS=12 / VPHONE_TLB_RANGE_PAGES=0 restore QEMU's defaults.
 export VPHONE_TARGET_PAGE_BITS=${VPHONE_TARGET_PAGE_BITS:-14}
 export VPHONE_TLB_RANGE_PAGES=${VPHONE_TLB_RANGE_PAGES:-1}
-# VPHONE_SAFE_TCG=1 turns off the three TCG speed tricks below (cross-page links, return-address
-# prefetch, inline jump cache lookup), which were only ever measured on x86-64 hosts: the first
-# thing to try when a guest misbehaves on an aarch64 host.
+# VPHONE_SAFE_TCG=1 turns off every fork TCG speed trick (cross-page links, return-address
+# prefetch/stack, inline jump cache lookup, indirect-branch cache, inline DC ZVA, lazy jump-cache
+# invalidation, native FP/SIMD, barrier TLB flush): the first thing to try when a guest misbehaves
+# on an aarch64 host.
 if [ "${VPHONE_SAFE_TCG:-0}" = 1 ]; then
-  export VPHONE_XPAGE_LINKS=0 VPHONE_RET_PREFETCH=0 VPHONE_INLINE_LOOKUP=0
+  export VPHONE_XPAGE_LINKS=0 VPHONE_XPAGE_REFILL=0 VPHONE_RET_PREFETCH=0 \
+    VPHONE_INLINE_LOOKUP=0 VPHONE_RAS=0 VPHONE_IBC=0 VPHONE_INLINE_ZVA=0 \
+    VPHONE_JC_LAZY_INVAL=0 VPHONE_FENCE=0 VPHONE_NATIVE_FP=0 VPHONE_FAST_F32=0 \
+    QEMU_TLB_UNSYNCED=0
 fi
 # Direct branches to another page chain through a TLB-checked link instead of a TB lookup
 # (qemu target/arm/tcg/translate-a64.c gen_goto_tb_checked). VPHONE_XPAGE_LINKS=0 disables.
@@ -118,6 +190,11 @@ export VPHONE_XPAGE_LINKS=${VPHONE_XPAGE_LINKS:-1}
 # The return's lookup (helper_vphone_lookup_fast) otherwise stalls on that entry's cache miss
 # (38% of its time); inline, QEMU's share of vCPU time fell from 47.8% to 44.6%.
 export VPHONE_RET_PREFETCH=${VPHONE_RET_PREFETCH:-2}
+# Broadcast TLB flushes (XNU's TLBI ...IS, thousands a second) as a barrier: every vCPU flushes its
+# own TLB and the source waits for them, falling back on QEMU's exclusive section (which stops
+# every vCPU) only when one is late (qemu accel/tcg/cputlb.c, QEMU_TLB_UNSYNCED). 0 restores the
+# exclusive section for every flush. Measured: boot to unlock 189-197 s -> 171-187 s.
+export QEMU_TLB_UNSYNCED=${QEMU_TLB_UNSYNCED:-2}
 # Touch: iOS accepts the USB touchscreen (hub port 2.1) as the built-in main-screen digitizer only
 # when its xHCI root port reports the device non-removable (PORTSC Device Removable, hcd-xhci.c).
 # Bit n = xHCI port n; 0x1fe = every port. VPHONE_XHCI_NONREMOVABLE=0 restores QEMU's default.
@@ -158,10 +235,19 @@ if [ "$CID" != 0 ]; then
   fi
 fi
 
+# The window's button bar (Home, Lock, volume, screenshot, and Fold on an iPhone Duo) and, on a
+# foldable guest, its rotation: tools/window/vphone-window.py talks to the window over its control
+# socket and to vphoned over vsock, and ends with QEMU. TOOLBAR=0 leaves the window bare.
+if [ "${GFX:-0}" = 1 ] && [ "${WINDOW:-0}" = 1 ] && [ "${TOOLBAR:-1}" = 1 ] && [ "$CID" != 0 ]; then
+  export REIMS_VGPU_WINDOW_CONTROL=${REIMS_VGPU_WINDOW_CONTROL:-${XDG_RUNTIME_DIR:-/tmp}/vphone-window-$CID.sock}
+  python3 "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/tools/window/vphone-window.py" \
+    "$REIMS_VGPU_WINDOW_CONTROL" --cid "$CID" --config "$VM/config.plist" &
+fi
+
 [ -n "${LOG:-}" ] && args+=(-D "$LOG")
 [ -n "${DFLAGS:-}" ] && args+=(-d "$DFLAGS")
 [ -n "${TRACE:-}" ] && args+=(-trace "$TRACE")
-[ -n "${GDB:-}" ] && args+=(-gdb "tcp::$GDB" -S)
+[ -n "${GDB:-}" ] && args+=(-gdb "tcp:127.0.0.1:$GDB" -S)
 
 # Hybrid hosts (this i7-14700K: P-cores 0-15, E-cores 16-27): keep QEMU on the performance
 # cores, where a vCPU thread runs TCG code far faster than on an efficiency core. arm64 big.LITTLE

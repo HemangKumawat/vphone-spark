@@ -1,0 +1,94 @@
+--- a/arch/arm64/kvm/sys_regs.c (upstream 16K-host)
++++ b/arch/arm64/kvm/sys_regs.c (4K+16K-host)
+@@ -1,11 +1,16 @@
++/* Apple guests always use 16 KiB translation granules (QEMU GXF_PAGE_SIZE), even on 4 KiB hosts. */
++#define APPLE_PT_SHIFT		14
++#define APPLE_PT_SIZE		(1ULL << APPLE_PT_SHIFT)
++#define APPLE_PT_MASK		(~(APPLE_PT_SIZE - 1))
++
+ int kvm_arm_apple_pt_store(struct kvm_vcpu *vcpu, phys_addr_t ipa, u64 far, u64 esr)
+ {
+ 	struct kvm_arm_apple_fast *f =
+ 		(void *)vcpu->run->s.padding + KVM_ARM_APPLE_FAST_OFFSET;
+ 	struct kvm_arm_apple_pt_slot slot;
+ 	struct kvm_host_map map;
+-	u64 cpsr = *vcpu_cpsr(vcpu), page = ipa & PAGE_MASK, leaf[8][16];
+-	u64 pc = *vcpu_pc(vcpu), base, va, cmp = 0, val, cur, sh, h, slots;
++	u64 cpsr = *vcpu_cpsr(vcpu), pt_page = ipa & APPLE_PT_MASK, leaf[8][16];
++	u64 pc = *vcpu_pc(vcpu), base, va, pt_off, entry_ipa, cmp = 0, val, cur, sh, h, slots;
+ 	u32 insn, rn, rt, rs = 31, seq, i, k, probe;
+ 	bool cas, ok = true, resync = false, shadow_w;
+ 	unsigned long hva[8];
+@@ -35,21 +40,25 @@
+ 	base = rn != 31 ? vcpu_get_reg(vcpu, rn) : (cpsr & 1) ? apple_sp_el1(vcpu, false, 0) :
+ 	       vcpu_gp_regs(vcpu)->sp;
+ 	va += base;
+-	if ((va & 7) || (!(esr & ESR_ELx_FnV) && (far & ~PAGE_MASK) != (va & ~PAGE_MASK)))
++	pt_off = va & ~APPLE_PT_MASK;
++	/* Check 8B align, FAR offset (when valid), and HPFAR bits [13:12] against pt_off. */
++	if ((va & 7) || (!(esr & ESR_ELx_FnV) && (far & ~APPLE_PT_MASK) != pt_off) ||
++	    ((ipa & ~APPLE_PT_MASK & ~0xfffULL) != (pt_off & ~0xfffULL)))
+ 		return apple_pt_why(f, 4);
++	entry_ipa = pt_page | pt_off;
+ 	val = rt == 31 ? 0 : vcpu_get_reg(vcpu, rt);
+ 	if (cas)
+ 		cmp = rs == 31 ? 0 : vcpu_get_reg(vcpu, rs);
+ 
+-	/* The page's slot: an even sequence number, the same before and after reading it. */
++	/* The 16 KiB guest table's slot: an even sequence number, unchanged across reads. */
+ 	slots = f->pt_table + KVM_ARM_APPLE_PT_SLOTS_OFFSET;
+-	h = ((page >> PAGE_SHIFT) * 0x9e3779b97f4a7c15ULL) >> (64 - ilog2(f->pt_nslots));
++	h = ((pt_page >> APPLE_PT_SHIFT) * 0x9e3779b97f4a7c15ULL) >> (64 - ilog2(f->pt_nslots));
+ 	for (probe = 0; probe < 32; probe++, h = (h + 1) & (f->pt_nslots - 1)) {
+ 		if (kvm_read_guest(vcpu->kvm, slots + h * sizeof(slot), &slot, sizeof(slot)))
+ 			return apple_pt_why(f, 5);
+ 		if (slot.key == 0)
+ 			return apple_pt_why(f, 6);
+-		if (slot.key == (page | KVM_ARM_APPLE_PT_KEY_VALID))
++		if (slot.key == (pt_page | KVM_ARM_APPLE_PT_KEY_VALID))
+ 			break;
+ 	}
+ 	if (probe == 32 || (slot.seq & 1) || slot.n == 0 || slot.n > ARRAY_SIZE(slot.shadow))
+@@ -62,12 +71,12 @@
+ 		/* A copy without a shadow page yet gets one from userspace, as the entry becomes valid. */
+ 		if (!slot.shadow[k] && apple_pt_shadow_desc(leaf[k], val))
+ 			return apple_pt_why(f, 9);
+-		/* The shadows' memslot is read-only to the guest; the host's mapping of it is writable. */
+-		hva[k] = slot.shadow[k] ? gfn_to_hva_prot(vcpu->kvm, slot.shadow[k] >> PAGE_SHIFT, &shadow_w) : 0;
++		/* Resolve the exact host page (4 KiB or 16 KiB) holding pt_off in this 16 KiB shadow table. */
++		hva[k] = slot.shadow[k] ? gfn_to_hva_prot(vcpu->kvm, (slot.shadow[k] + pt_off) >> PAGE_SHIFT, &shadow_w) : 0;
+ 		if (slot.shadow[k] && kvm_is_error_hva(hva[k]))
+ 			return apple_pt_why(f, 10);
+ 	}
+-	if (kvm_vcpu_map(vcpu, page >> PAGE_SHIFT, &map))
++	if (kvm_vcpu_map(vcpu, entry_ipa >> PAGE_SHIFT, &map))
+ 		return apple_pt_why(f, 11);
+ 
+ 	/* Userspace reuses no shadow page while this runs, and the slot it published still stands. */
+@@ -80,7 +89,7 @@
+ 		return apple_pt_why(f, 12);
+ 	}
+ 
+-	ptr = (u64 *)((u8 *)map.hva + (va & ~PAGE_MASK));
++	ptr = (u64 *)((u8 *)map.hva + (entry_ipa & ~PAGE_MASK));
+ 	if (cas) {
+ 		cur = cmpxchg64(ptr, cmp, val);
+ 		ok = cur == cmp;
+@@ -98,7 +107,7 @@
+ 				resync |= sh != 0;
+ 				continue;
+ 			}
+-			if (put_user(sh, (u64 __user *)(hva[k] + (va & ~PAGE_MASK))))
++			if (put_user(sh, (u64 __user *)(hva[k] + (pt_off & ~PAGE_MASK))))
+ 				resync = true;
+ 		}
+ 		smp_mb();
+@@ -114,7 +123,7 @@
+ 	f->pt_handled++;
+ 	if (!resync)
+ 		return 1;
+-	f->pt_resync = page | (va & ~PAGE_MASK);
++	f->pt_resync = entry_ipa;
+ 	vcpu->run->exit_reason = KVM_EXIT_HYPERCALL;
+ 	vcpu->run->hypercall = (typeof(vcpu->run->hypercall)) { .nr = KVM_ARM_APPLE_PT_RESYNC };
+ 	return 0;

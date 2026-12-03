@@ -15,8 +15,8 @@ Three parts are guesses until a real guest confirms them: QMP input reaching iOS
 | `ANY /phones/{id}/v1/...` | that phone's own vphoned API (vphone-cli `Research/vphoned_http_api.md`), unchanged |
 | `POST /batch` | one vphoned call on many phones, at most `max_awake` at a time |
 | `GET /events` | one WebSocket: every phone's events plus the fleet's, each tagged with its phone |
-| `GET /phones/{id}/screen` | a PNG (QMP `screendump`), else a JPEG from vphoned |
-| `POST /phones/{id}/input` | tap, swipe, home, keys and text through QMP |
+| `GET /phones/{id}/screen` | a PNG (QMP `screendump` as PPM encoded to PNG on the host thread, or `?format=ppm` for raw PPM), else a JPEG from vphoned; returns `X-Screen-Source` and `X-Screen-Size` |
+| `POST /phones/{id}/input` | tap, swipe, home, keys and text through QMP (coordinates follow the phone's `gfx-res`) |
 | `GET /diag`, `GET /phones/{id}/diag`, `GET /phones/{id}/logs?tail=N` | what is wrong and what to do about it |
 | `vphone-fleet mcp` | all of the above as MCP tools, over stdin/stdout |
 
@@ -157,7 +157,7 @@ also ends its stream. The server pings every 15 s when nothing happens.
 
 | Body | Does |
 |---|---|
-| `{"action":"tap","x":645,"y":1400}` | press and release at a screen pixel (1290 x 2796) |
+| `{"action":"tap","x":645,"y":1400}` | press and release at a screen pixel (bounded/scaled by the phone's `gfx-res`, default `1290x2796`; see `GET /phones/{id}` `screen_size` or `X-Screen-Size`) |
 | `{"action":"swipe","x0":..,"y0":..,"x1":..,"y1":..,"ms":300,"steps":20}` | drag from one point to another |
 | `{"action":"home"}` | the home button (QEMU's middle button) |
 | `{"action":"key","keys":["ret","esc"]}` | QEMU qcodes, one after another |

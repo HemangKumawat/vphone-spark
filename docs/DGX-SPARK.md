@@ -3,11 +3,15 @@
 How to set up a DGX Spark (GB10: 10 Cortex-X925 and 10 Cortex-A725 cores, 128 GB unified memory,
 Linux aarch64) to run many virtual iPhones, each with its own data.
 
-**Status: untested on Spark.** Nothing here has been built or booted on a DGX Spark yet. The
-requirements below come from this repository's source, NVIDIA's documentation, community reports
-and Ubuntu's standard procedures; where one has a source it is linked, and the rest is inferred. [SPARK-BOOT-CHECKLIST.md](SPARK-BOOT-CHECKLIST.md) is the order in which
-to prove them, and [AGENT-BRINGUP.md](AGENT-BRINGUP.md) is the guide for whoever (person or AI agent)
-does the bring-up.
+**Status: TCG bring-up proven on DGX Spark (PR #2, `@frank10008`); v0.6 merge + fleet/memory
+optimizations verified in CI and ready to re-measure on Spark.** On a GB10 Spark running DGX OS
+(Ubuntu 24.04.4, kernel `6.17.0-1014-nvidia`, Secure Boot on), PR #2 built the stack, restored and
+booted iOS 26.6.2 (~3 min to unlock), created 14 btrfs reflink phones (~40–50 MB exclusive each),
+and parked/woke phones under `vphone-fleet serve` (~14 s wake). That run was on the v0.1 base; this
+branch now merges upstream `vphone-linux v0.6` (TCG + GPU idle-spin fixes + `--trim`), raises
+`wake_secs` to 60, adds tiered zswap→NVMe deep-park, host-side PPM→PNG screendumps, and per-phone
+`gfx-res` input scaling. [SPARK-BOOT-CHECKLIST.md](SPARK-BOOT-CHECKLIST.md) and
+[AGENT-BRINGUP.md](AGENT-BRINGUP.md) track what is proven and what to re-measure next.
 
 ## First: no App Store, no Apple ID
 
@@ -24,34 +28,39 @@ does not depend on the host CPU: a Spark changes nothing here.
 ## Credits
 
 This is a port of [YahiaAngelo/vphone-linux](https://github.com/YahiaAngelo/vphone-linux) (MIT,
-based on commit `3678abe`), which runs [Lakr233/vphone-cli](https://github.com/Lakr233/vphone-cli)'s
-virtual iPhone (MIT) on Linux. The emulator is
-[YahiaAngelo/qemu-vphone](https://github.com/YahiaAngelo/qemu-vphone), built on
-[ChefKissInc/Inferno](https://github.com/ChefKissInc/Inferno) (formerly QEMUAppleSilicon). The GPU
-path is steelbrain's [reims-vgpu](https://github.com/steelbrain/reims-vgpu) and
-[metal2vulkan](https://github.com/steelbrain/metal2vulkan) (GPL-2.0-or-later or LGPL-3.0-or-later). The VM platform is the one of
-Apple's [Private Cloud Compute research environment](https://github.com/apple/security-pcc). Full
-list: [README.md](../README.md#credits); licences: [LICENSING.md](LICENSING.md).
+merged through release `v0.6`, commit `5c4e0ec`), which runs
+[Lakr233/vphone-cli](https://github.com/Lakr233/vphone-cli)'s virtual iPhone (MIT, pinned at `2.17.1`)
+on Linux. The emulator is [YahiaAngelo/qemu-vphone](https://github.com/YahiaAngelo/qemu-vphone)
+(`be35519`), built on [ChefKissInc/Inferno](https://github.com/ChefKissInc/Inferno) (formerly
+QEMUAppleSilicon). The GPU path is steelbrain's
+[reims-vgpu](https://github.com/steelbrain/reims-vgpu) (`3b74486`) and
+[metal2vulkan](https://github.com/steelbrain/metal2vulkan) (`6adfad1`, GPL-2.0-or-later or
+LGPL-3.0-or-later). The VM platform is the one of Apple's
+[Private Cloud Compute research environment](https://github.com/apple/security-pcc). DGX Spark
+Ubuntu 24.04 bring-up fixes (private libimobiledevice 1.4 stack, meson/nettle fallbacks, boot-window
+parking fix) were proven on hardware by `@frank10008` in PR #2. Full list:
+[README.md](../README.md#credits); licences: [LICENSING.md](LICENSING.md).
 
 ## What changes on a Spark, and what does not
 
-- **Emulation only (TCG).** iOS needs Apple CPU features that no other Arm core has: the GXF
-  guarded levels and SPRR permissions that SPTM and TXM use, and Apple's own system registers. The
-  emulator implements them in software (`qemu/hw/vmapple/vresearch101.c`, `qemu/target/arm/`). KVM
-  runs the guest on the host CPU and cannot add instructions the hardware lacks, so the Spark's
-  Arm cores do not make iOS run natively. Whether a VMM could trap and emulate them under KVM is an
-  open question ([AGENT-BRINGUP.md](AGENT-BRINGUP.md#open-question-hardware-virtualization)).
-- **Speed: expect about the x86-64 numbers** (inferred, untested on Spark): a cold app launch about
-  20 s, a warm one 4-8 s, unlock 1.5-5 minutes after start. The X925 is in the same single-thread
-  class as the tested i7-14700K.
+- **Emulation (TCG) on `main`; experimental KVM on `kvm-spark`.** On `main`, iOS runs under QEMU's
+  TCG (`apple-gxf` CPU, emulating GXF/SPRR/Apple sysregs in software). Upstream `v0.6` added a KVM
+  trap-and-emulate backend for Apple Silicon Linux hosts (16 KiB host pages, `docs/KVM.md`); an
+  untested 4 KiB-host-page adaptation for GB10 lives on the separate `kvm-spark` branch so TCG on
+  `main` stays undisturbed.
+- **Measured Spark speed (v0.1 baseline, PR #2):** iOS 26.6.2 booted to unlock in ~3 minutes, park→wake
+  took ~14 s, and idle phones drew ~3.4–3.5 host cores before v0.6's TCG/GPU fixes (`MercuryPosterExt`
+  XR10 tile shader, `VPHONE_RAS`, `VPHONE_IBC`, `VPHONE_INLINE_ZVA`, `QEMU_TLB_UNSYNCED=2`,
+  `tools/service-profile.py --trim`). Re-measuring idle cores and boot time on v0.6 is the top
+  next benchmark.
 - **A bigger code cache.** QEMU's x86-64 code generator caps `TB_SIZE` at 2 GiB; the aarch64 one
   does not, so `run-vphone.sh` defaults to 4096 MiB on aarch64.
 - **Core tiers.** `run-vphone.sh` and `tools/pin-threads.sh` find the fast cores from
   `cpu_capacity` at run time; `tools/check-host.sh` names X925 and A725 cores by their MIDR part
   numbers (`0xd85`, `0xd87`).
-- **The fork's TCG speed tricks only ever ran on x86-64.** If a guest crashes, hangs or draws
-  garbage on the Spark, start it with `VPHONE_SAFE_TCG=1` first. That turns off cross-page links,
-  return-address prefetch and inline jump-cache lookup ([PERFORMANCE.md](PERFORMANCE.md#launcher-switches)).
+- **Safety fallback for TCG speed tricks.** Upstream v0.6's new TCG switches were measured on x86-64.
+  If a guest crashes, hangs or draws garbage on aarch64, start it with `VPHONE_SAFE_TCG=1` first to
+  turn off all 12 custom TCG speed switches ([PERFORMANCE.md](PERFORMANCE.md#launcher-switches)).
 
 ## Host setup
 
@@ -111,9 +120,10 @@ every change.
 cd fleet && rustup target add aarch64-unknown-linux-musl && cargo spark   # vphone-fleet, vphone-api-proxy
 ```
 
-Untested on Spark: the vphone-cli tooling should land in
-`linux-create/.build/out/out/Products/Debug-linux-aarch64/` (inferred from the x86-64 path).
-`cargo spark` makes static binaries in `fleet/target/aarch64-unknown-linux-musl/release/`.
+The vphone-cli tooling lands in
+`linux-create/.build/out/out/Products/Release-linux-aarch64/vphone-cli` (called via
+`linux-create/vphone-cli`). `cargo spark` makes static binaries in
+`fleet/target/aarch64-unknown-linux-musl/release/` (or `$CARGO_TARGET_DIR` when set).
 
 ## Many phones, each with its own data
 

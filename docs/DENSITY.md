@@ -5,9 +5,11 @@ caches, sign-ins and accounts survive its restarts, and no phone can see or chan
 page covers the on-disk layout, each phone's identity, the launch profiles, the tools, the fleet
 manager `vphone-fleet`, parking idle phones, and an estimate of how many phones fit on a DGX Spark.
 
-**Status: untested on Spark.** The layout, the tools and `vphone-fleet` were checked on fake sparse
-images on btrfs with a fake QEMU, without booting (see [Checks](#checks)). The phone counts are
-inferred from x86-64 measurements, not measured on a Spark.
+**Status: proven on DGX Spark for 14 btrfs reflink phones & `vphone-fleet serve` parking (PR #2,
+`@frank10008`); v0.6 merge + deep-park writeback + PPM→PNG screendumps verified in CI and ready to
+re-measure on Spark.** On v0.1, PR #2 measured ~40–50 MB exclusive per fresh clone, ~14 s wake time,
+~3.4–3.5 cores per idle phone (`max_awake = 5`), and ~6 GB RSS while parked. This branch adds
+upstream v0.6's idle-CPU fixes, tiered zswap→NVMe deep-park (`deep_park_secs = 3600`), and `wake_secs = 60`.
 
 ## Why a reflink copy holds all of a phone's state
 
@@ -181,7 +183,7 @@ The control API takes the same token check as a phone's API (`Authorization: Bea
 
 | Request | Does |
 |---|---|
-| `GET /phones`, `GET /phones/ID` | each phone's state (`active`, `idle`, `parked`, `stopped`), pid, health, seconds since last use, CID, API port; one phone also with its API token |
+| `GET /phones`, `GET /phones/ID` | each phone's state (`active`, `idle`, `parked`, `stopped`), pid, health, seconds since last use, CID, API port, `screen_size`; one phone also with its API token (direct lookup) |
 | `POST /phones?ids=A,B&from=GOLDEN[&profile=P]` | create |
 | `POST /phones/start?ids=A,B`, `POST /phones/stop` | start or stop (default: all) |
 | `POST /phones/ID/start`, `stop`, `park`, `wake` | one phone; `wake` answers after `/v1/health` |
@@ -191,7 +193,7 @@ The control API takes the same token check as a phone's API (`Authorization: Bea
 | `GET /features`, `PUT /features/NAME {"on": false}` | [feature switches](#feature-switches) |
 | `ANY /phones/ID/v1/...` | that phone's vphoned API, token stripped, woken first if parked ([AUTOMATION.md](AUTOMATION.md)) |
 | `POST /batch`, `GET /events` | one call on many phones; one WebSocket of every phone's and the fleet's events |
-| `GET /phones/ID/screen`, `POST /phones/ID/input` | a PNG through QMP; tap, swipe, keys and text through QMP |
+| `GET /phones/ID/screen`, `POST /phones/ID/input` | QMP `screendump` as PPM encoded to PNG on the host thread (never under QEMU's BQL), or raw `?format=ppm`; tap, swipe, keys and text scaled to the phone's `gfx-res` |
 | `GET /diag`, `GET /phones/ID/diag`, `GET /phones/ID/logs?tail=N` | every check with a hint per failure (`vphone-fleet doctor`), and log tails |
 
 Examples in curl and Python, the MCP server (`vphone-fleet mcp`) and the diagnosis flow:
@@ -246,7 +248,8 @@ QMP `stop`/`cont` plus `memory.reclaim` and zswap:
 |---|---|---|
 | ACTIVE | used within `idle_secs` (60) | `cpu.weight` 1000, the fast cores |
 | IDLE | no use for `idle_secs` | `cpu.weight` 100, every core |
-| PARKED | no use for `park_secs` (300), or the least recently used past `max_awake` (8) | QMP `stop`: no CPU at all; with `memory_reclaim`, `reclaim_on_park` (3G) written to its `memory.reclaim` |
+| PARKED | no use for `park_secs` (300), or the least recently used past `max_awake` (8) | QMP `stop`: no CPU at all; with `memory_reclaim`, `memory.zswap.writeback = 0` (when `deep_park_secs > 0`) and `reclaim_on_park` (3G) written to `memory.reclaim` (fast RAM zswap) |
+| DEEP-PARKED | parked for `deep_park_secs` (3600, `0` disables) with `memory_reclaim` on | `memory.zswap.writeback = 1` and `reclaim_on_deep_park` (4G) written to `memory.reclaim` so cold pages spill to NVMe swap; waking resets `writeback = 0` |
 
 A use is a connection to the phone's API port (`vphone-api-proxy --activity` touches
 `runs/<id>/activity`), or a start or wake through the control API. Health checks go straight to the
@@ -317,9 +320,9 @@ Ranked by expected gain (all inferred):
 
 | Lever | Rule | Expected gain | How to measure |
 |---|---|---|---|
-| NVMe writeback for long-parked phones | `memory.zswap.writeback` 1 only for phones parked over an hour, 0 for the rest | about 40+ phones; their wake is slower (pages come back from NVMe) | wake latency, and `zswpwb` in `memory.stat` |
 | Guest RAM 3G in `lite` | only after measuring that a light app never needs more | about a quarter more phones by RAM | jetsam events in vphoned's logs at 3G against 4G |
-| 1x display scale in `lite` | [PERFORMANCE.md](PERFORMANCE.md), display scale | less GPU and copy work per frame | CPU per idle phone at 1x and 3x |
+| 1x display scale in `lite` (`ALIGN32=1`, `448x932`) | [PERFORMANCE.md](PERFORMANCE.md), display scale (now scaled automatically by `POST /phones/ID/input`) | less GPU and copy work per frame | CPU per idle phone at 1x and 3x |
+| Guest service trimming (`--trim`) | `tools/service-profile.py` from upstream v0.6 | lower idle CPU per phone | CPU-s per 20 s before and after trimming |
 | KSM | only for `GFX=0` phones ([below](#host-facts-that-change-with-the-phone-count)) | 25-40% of their RAM | `/sys/kernel/mm/ksm/pages_sharing` |
 
 ## Feature switches
@@ -351,7 +354,7 @@ profile can set them too:
 
 | Switch | Default | What it does | Turn it off when |
 |---|---|---|---|
-| `VPHONE_SAFE_TCG` | `0` | `1` turns off the three TCG speed tricks below | first thing to try when a guest misbehaves on an aarch64 host |
+| `VPHONE_SAFE_TCG` | `0` | `1` turns off all 12 custom TCG speed switches (`VPHONE_XPAGE_LINKS`, `VPHONE_XPAGE_REFILL`, `VPHONE_RET_PREFETCH`, `VPHONE_INLINE_LOOKUP`, `VPHONE_RAS`, `VPHONE_IBC`, `VPHONE_INLINE_ZVA`, `VPHONE_JC_LAZY_INVAL`, `VPHONE_FENCE`, `VPHONE_NATIVE_FP`, `VPHONE_FAST_F32`, `QEMU_TLB_UNSYNCED`) | first thing to try when a guest misbehaves on an aarch64 host |
 | `VPHONE_XPAGE_LINKS` | `1` | checked cross-page direct-branch links | crashes or hangs that `VPHONE_SAFE_TCG=1` cures: find which of the three |
 | `VPHONE_RET_PREFETCH` | `2` | return-address jump cache prefetch at calls | as above |
 | `VPHONE_INLINE_LOOKUP` | `2` | jump cache lookup at `BR`/`BLR`/`RET` without the generic helper | as above |

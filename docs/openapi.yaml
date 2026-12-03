@@ -175,21 +175,31 @@ paths:
         "503": { $ref: "#/components/responses/FeatureOff" }
 
   /phones/{id}/screen:
-    parameters: [{ $ref: "#/components/parameters/id" }]
+    parameters:
+      - $ref: "#/components/parameters/id"
+      - name: format
+        in: query
+        schema: { type: string, enum: [png, ppm], default: png }
+        description: "`png` (default, host-encoded from QMP PPM off-BQL) or `ppm` (raw QMP PPM)"
     get:
       tags: [automation]
       summary: A screenshot
       description: |
-        A PNG from QMP `screendump`. If that fails, a JPEG from vphoned's `screen.screenshot`.
-        `X-Screen-Source` says which (`qmp` or `vphoned`). A parked phone is woken first.
+        Captures raw PPM via QMP `screendump` (never compressing PNG under QEMU's global lock) and
+        encodes to PNG on the HTTP handler thread unless `?format=ppm` is requested. If QMP fails,
+        falls back to vphoned's `screen.screenshot`. `X-Screen-Source` says which (`qmp` or
+        `vphoned`) and `X-Screen-Size` gives `WxH` in pixels.
       responses:
         "200":
           description: The image
           headers:
             X-Screen-Source: { schema: { type: string, enum: [qmp, vphoned] } }
+            X-Screen-Size: { schema: { type: string, example: "1290x2796" } }
           content:
             image/png: { schema: { type: string, contentMediaType: image/png } }
+            image/x-portable-pixmap: { schema: { type: string, contentMediaType: image/x-portable-pixmap } }
             image/jpeg: { schema: { type: string, contentMediaType: image/jpeg } }
+        "400": { $ref: "#/components/responses/Error" }
         "409": { $ref: "#/components/responses/Error" }
         "502": { $ref: "#/components/responses/Error" }
 
@@ -199,10 +209,10 @@ paths:
       tags: [automation]
       summary: Tap, swipe, home, keys or text through QMP input-send-event
       description: |
-        Coordinates are screen pixels (1290 x 2796). They are scaled to QEMU's absolute axes
-        (0-32767). `home` is the middle button. `key` takes QEMU qcodes, and `text` types a US
-        layout. The answer lists the QMP commands sent. Feature switch `qmp_input`. Untested on
-        Spark: checked against a fake QMP only.
+        Coordinates are screen pixels matching the phone's `gfx-res` (default `1290x2796`; see
+        `Phone.screen_size` or `X-Screen-Size`). They are scaled to QEMU's absolute axes (0-32767).
+        `home` is the middle button. `key` takes QEMU qcodes, and `text` types a US layout. The
+        answer lists the QMP commands sent. Feature switch `qmp_input`.
       requestBody:
         required: true
         content:
@@ -462,6 +472,7 @@ components:
         api_port: { type: integer }
         golden: { type: [string, "null"] }
         profile: { type: [string, "null"] }
+        screen_size: { type: string, example: "1290x2796" }
     Check:
       type: object
       required: [check, status]

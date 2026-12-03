@@ -1,10 +1,12 @@
 # Bringing vphone-spark up on a DGX Spark: a guide for an AI agent (or a person)
 
 **In one paragraph.** This repository runs many virtual iPhones on one Linux aarch64 host, each with
-its own persistent data, aimed at the NVIDIA DGX Spark. Everything was written and tested on an
-x86-64 Linux host; **nothing has run on a Spark yet**. Your job, if you take it, is to prove it
-there step by step, fix what breaks, and report what you measured. This page is context and
-suggestions, not a rulebook: you decide how to work. The step-by-step commands are in
+its own persistent data, aimed at the NVIDIA DGX Spark. Community PR #2 (`@frank10008`) proved the
+initial TCG bring-up on a real DGX Spark (Ubuntu 24.04.4, kernel `6.17.0-1014-nvidia`, Secure Boot
+on): iOS 26.6.2 booted, 14 btrfs reflink phones created, and `vphone-fleet serve` parked and woke
+phones. This branch now merges upstream `vphone-linux v0.6` plus fleet/proxy optimizations; the next
+job is re-measuring boot time, idle CPU, deep-park zswap→NVMe reclaim, and (optionally) testing the
+experimental `kvm-spark` branch. The step-by-step commands are in
 [SPARK-BOOT-CHECKLIST.md](SPARK-BOOT-CHECKLIST.md), the host setup in [DGX-SPARK.md](DGX-SPARK.md).
 
 **Before anything else: no App Store.** These are Apple research VMs. App Store and Apple ID sign-in
@@ -15,12 +17,11 @@ apps run ([DGX-SPARK.md](DGX-SPARK.md#first-no-app-store-no-apple-id)). No host 
 
 | Part | State | Evidence |
 |---|---|---|
-| iOS 26.6.2 / 27.0.1 / 27.1 boot to the home screen, touch, vphoned, sideloaded apps | proven on one x86-64 Linux PC (upstream) | [README.md](../README.md#upstream-vphone-linux) |
-| aarch64 host glue: build paths, Vulkan ICD lookup, TB_SIZE 4096, core tiers, `VPHONE_SAFE_TCG` | written, untested on Spark | commit "Run the Linux glue on aarch64 hosts" |
-| One golden, reflink phones, per-phone identity, `phone-up.sh` refusals | checked on fake images on btrfs, nothing booted | [DENSITY.md](DENSITY.md#checks) |
-| `vphone-fleet` (lifecycle, parking, API, MCP) and `vphone-api-proxy` | `cargo test` against fake QEMU and fake vphoned on x86-64; untested against a real guest | [DENSITY.md](DENSITY.md#checks), [AUTOMATION.md](AUTOMATION.md) |
-| Building on aarch64 | untested (CI builds and tests `fleet/` on an arm64 runner when the repository is public) | `.github/workflows/validate.yml` |
-| Booting on GB10, Vulkan on GB10, multiple phones at once, a clone with a new ECID, parking on a real guest, the phones-per-Spark number | **untested** | the checklist exists to prove these |
+| iOS 26.6.2 / 27.x boot, touch, vphoned, sideloaded apps | proven on x86-64 (upstream v0.6) and DGX Spark (iOS 26.6.2, PR #2) | [README.md](../README.md), PR #2 (`@frank10008`) |
+| Ubuntu 24.04 / DGX OS build (private libimobiledevice 1.4, meson ≥ 1.5, nettle 3.10.2, MOK-signed `apfs.ko`) | proven on DGX Spark (PR #2) | `setup/setup.sh`, `tools/build-imobiledevice-stack.sh` |
+| One golden, 14 btrfs reflink phones, `vphone-fleet serve` park/wake | proven on DGX Spark (PR #2: ~40–50 MB exclusive/clone, ~14 s wake) | PR #2, [DENSITY.md](DENSITY.md) |
+| Upstream v0.6 TCG/GPU fixes + `--trim`, host-side PPM→PNG screendumps, dynamic `gfx-res`, lock-free QMP, tiered zswap deep-park, btrfs `phone-isolation-check.sh` | verified in CI (`cargo test`, live btrfs test); **not yet re-measured on Spark** | `.github/workflows/validate.yml` |
+| Re-ECID'd clone (`rotate_ecid = true`), `lite` 4G/4-vCPU floor, `GFX=0` headless, 4 KiB-host KVM (`kvm-spark` branch) | **untested on Spark** | checklist step 8 & `kvm-spark` branch |
 
 ## The bring-up ladder
 
@@ -151,27 +152,16 @@ branch.
 
 ## Open question: hardware virtualization
 
-When there is time to experiment: could the Mac's approach make the phones faster here? On a Mac,
-vphone-cli runs iOS with hardware virtualization (Virtualization.framework on Apple silicon). Here
-iOS runs under QEMU's TCG emulation, because KVM on the Spark's Arm cores lacks the Apple CPU
-extensions iOS uses (GXF, SPRR, Apple system registers; see [What we found](#what-we-found-with-sources)).
-TCG is why CPU is the density limit. The question is whether hardware virtualization on the Spark is
-a simple move, a big project or impossible, and if possible, what the path is. Leads, none proven:
+Upstream `vphone-linux v0.6` proved that KVM trap-and-emulate runs iOS near-natively on Apple
+Silicon Linux hosts (`docs/KVM.md`, `kvm/linux-aurora-kvm/0001-kvm-arm64-userspace-exits-for-apple-guests.patch`).
+The kernel patch uses standard ARM64 KVM exits and ARMv8.3+ PAC keys — no Apple-only instructions —
+but assumes a 16 KiB host page size (`PAGE_SHIFT == 14`), whereas DGX Spark runs a 4 KiB host kernel
+(`PAGE_SHIFT == 12`, required by `reims-vgpu`).
 
-1. KVM plus trapping and emulating the Apple-specific registers and instructions in the VMM.
-   Commercial iOS-on-Arm-server virtualization is publicly reported to work this way; find primary
-   sources.
-2. Which iOS code paths actually touch GXF and SPRR, and whether the PCC research VM configuration
-   needs them.
-3. Whether the `vresearch101` machine can run with `-accel kvm` on aarch64 for the parts that do not
-   need Apple extensions.
-4. A cheap first experiment: boot with `-accel kvm` on the Spark (`run-vphone.sh` sets `-accel tcg`
-   today) and record exactly where and why it fails: the first trapped instruction or register.
-
-Time-box each experiment, change one thing at a time, keep failing and passing output, and never
-risk the working TCG setup (a separate branch and a separate phone copy). Report a short note with
-sources: simple, big project or blocked, plus the first concrete step. Build it only once the
-evidence says the path is real.
+An experimental 4 KiB-host adaptation + test plan lives on the separate **`kvm-spark`** branch
+(`kvm/spark-4k/` and `docs/KVM-SPARK.md`) so `main`'s proven TCG stack is never put at risk. Test
+it on a spare phone copy and record results (including `VR_NO_KERNEL_PT=1` baseline and
+`kvm/kvm-exits-test.c`) before considering merging KVM into `main`.
 
 ## Reporting back
 

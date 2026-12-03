@@ -14,8 +14,9 @@ set -Eeuo pipefail
 # shellcheck disable=SC1091  # this checkout's own lib/common.sh, resolved at run time
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/common.sh"
 # vphone-cli finds guest-resources/ in its working directory (VPhoneResources.resolve falls back to
-# it), and the release phase links it at the checkout root: run from there wherever we were called.
-cd "$VSETUP_SRC"
+# it), and the release phase links it at the checkout root: run from there wherever we were called
+# (skip when $VSETUP_SRC does not exist yet, e.g. under --dry-run / --list).
+[ ! -d "$VSETUP_SRC" ] || cd "$VSETUP_SRC"
 
 # Timeouts (seconds) and helper readiness are configurable by vphone-linux callers. The defaults
 # leave room for slow hosts (WSL, software rendering): the first-boot data migration has taken over

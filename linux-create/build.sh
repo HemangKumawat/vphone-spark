@@ -78,7 +78,10 @@ if [ "$has_configuration" = 0 ]; then
 fi
 # The restore engine links the libimobiledevice stack; on distros without a new enough one
 # (Ubuntu 24.04 / DGX OS) build it privately and point the C targets and the linker at it.
-imd=$("$here/../tools/build-imobiledevice-stack.sh")
+imd=""
+if [ -x "$here/../tools/build-imobiledevice-stack.sh" ]; then
+  imd=$("$here/../tools/build-imobiledevice-stack.sh")
+fi
 imd_flags=()
 if [ -n "$imd" ]; then
   imd_flags=(-Xcc "-I$imd/include" -Xlinker "-L$imd/lib" -Xlinker -rpath -Xlinker "$imd/lib")

@@ -41,7 +41,7 @@ fn decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn query_value(query: &str, key: &str) -> Option<String> {
+pub(crate) fn query_value(query: &str, key: &str) -> Option<String> {
     query
         .split('&')
         .filter_map(|kv| kv.split_once('='))
@@ -133,12 +133,7 @@ pub(crate) fn route(
     match (method, segs.as_slice()) {
         ("GET", ["phones"]) => (200, format!("[{}]", lock(fleet).list_json().join(","))),
         ("GET", ["phones", id]) => {
-            let prefix = format!("{{\"id\":{},", json_string(id));
-            let Some(item) = lock(fleet)
-                .list_json()
-                .into_iter()
-                .find(|j| j.starts_with(&prefix))
-            else {
+            let Some(item) = lock(fleet).phone_json(id) else {
                 return refuse(404, &format!("no phone {id}"));
             };
             let token = std::fs::read_to_string(paths.run(id).join("api-token")).ok();

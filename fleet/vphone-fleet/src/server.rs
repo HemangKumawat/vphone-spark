@@ -12,7 +12,7 @@ use std::time::Duration;
 use serde_json::json;
 use vphone_api_proxy::{Head, Token, admit, log, read_head};
 
-use crate::api::{feature_off, lock, route, stop_one};
+use crate::api::{feature_off, lock, query_value, route, stop_one};
 use crate::config::{Config, Feature, Paths};
 use crate::fleet::Fleet;
 use crate::{events, gateway, host, screen};
@@ -111,13 +111,21 @@ fn handle(mut client: TcpStream, fleet: &Mutex<Fleet>, token: &Token) {
             return;
         }
         ("GET", ["phones", id, "screen"]) => {
-            match screen::shot(fleet, id) {
-                Ok((kind, image, source)) => respond(
+            let query = head.target().split_once('?').map_or("", |(_, q)| q);
+            let fmt = match screen::ShotFormat::parse(query_value(query, "format").as_deref()) {
+                Ok(fmt) => fmt,
+                Err(e) => return refuse(&mut client, 400, &e),
+            };
+            match screen::shot(fleet, id, fmt) {
+                Ok(shot) => respond(
                     &mut client,
                     200,
-                    kind,
-                    &format!("X-Screen-Source: {source}\r\n"),
-                    &image,
+                    shot.content_type,
+                    &format!(
+                        "X-Screen-Source: {}\r\nX-Screen-Size: {}x{}\r\n",
+                        shot.source, shot.size.0, shot.size.1
+                    ),
+                    &shot.bytes,
                 ),
                 Err((code, e)) => refuse(&mut client, code, &e),
             }

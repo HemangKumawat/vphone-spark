@@ -29,6 +29,7 @@ mod tools;
 
 const TOKEN: &str = "test-token-0123456789abcdef";
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\nfake-frame";
+const PPM: &[u8] = b"P6\n4 2\n255\n\x10\x20\x30\x10\x20\x30\x40\x50\x60\x70\x80\x90\x01\x02\x03\x04\x05\x06\x07\x08\x09\xaa\xbb\xcc";
 const JPEG: &[u8] = b"\xff\xd8\xff\xe0fake-jpeg";
 
 /// A test's temp folder, removed when dropped: a passing or failing test leaves nothing in /tmp.
@@ -94,7 +95,11 @@ pub(crate) fn fake_qmp(socket: &Path) -> Arc<Mutex<Vec<String>>> {
                         "{\"return\": {\"status\": \"running\", \"running\": true}}\n"
                     }
                     "screendump" => {
-                        fs::write(msg["arguments"]["filename"].as_str().unwrap(), PNG).unwrap();
+                        let bytes = match msg["arguments"]["format"].as_str() {
+                            Some("ppm") => PPM,
+                            _ => PNG,
+                        };
+                        fs::write(msg["arguments"]["filename"].as_str().unwrap(), bytes).unwrap();
                         "{\"return\": {}}\n"
                     }
                     _ => "{\"return\": {}}\n",

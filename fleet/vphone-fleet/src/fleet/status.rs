@@ -7,7 +7,7 @@ use vphone_api_proxy::{Upstream, json_string};
 
 use super::{Fleet, HEALTH_EVERY, Power};
 use crate::config::Feature;
-use crate::phone;
+use crate::{phone, screen};
 
 /// A running phone as `/diag` reports it.
 #[derive(Debug, Clone)]
@@ -106,30 +106,40 @@ impl Fleet {
         out
     }
 
+    fn format_phone_json(&self, t: &phone::PhoneToml, now: u64) -> String {
+        let (state, pid, healthy, used) = match self.phones.get(&t.id) {
+            Some(p) => (
+                p.power.name(),
+                p.pid.to_string(),
+                p.healthy.map_or("null".to_owned(), |h| h.to_string()),
+                now.saturating_sub(p.last_used).to_string(),
+            ),
+            None => ("stopped", "null".into(), "null".into(), "null".into()),
+        };
+        let (w, h) = screen::resolution(&self.paths.phone(&t.id));
+        format!(
+            "{{\"id\":{},\"state\":\"{state}\",\"pid\":{pid},\"healthy\":{healthy},\"last_used_secs_ago\":{used},\"cid\":{},\"api_port\":{},\"golden\":{},\"profile\":{},\"screen_size\":\"{w}x{h}\"}}",
+            json_string(&t.id),
+            t.cid,
+            t.api_port,
+            json_string(&t.golden),
+            t.profile.as_deref().map_or("null".to_owned(), json_string)
+        )
+    }
+
+    /// One phone folder with its run-time state, as a JSON object (direct lookup, no full scan).
+    pub(crate) fn phone_json(&self, id: &str) -> Option<String> {
+        phone::check_name("phone id", id).ok()?;
+        let t = phone::PhoneToml::read(&self.paths.phone(id)).ok()?;
+        Some(self.format_phone_json(&t, (self.clock)()))
+    }
+
     /// Every phone folder with its run-time state, as JSON objects.
     pub(crate) fn list_json(&self) -> Vec<String> {
         let now = (self.clock)();
         phone::list(&self.paths)
             .iter()
-            .map(|t| {
-                let (state, pid, healthy, used) = match self.phones.get(&t.id) {
-                    Some(p) => (
-                        p.power.name(),
-                        p.pid.to_string(),
-                        p.healthy.map_or("null".to_owned(), |h| h.to_string()),
-                        now.saturating_sub(p.last_used).to_string(),
-                    ),
-                    None => ("stopped", "null".into(), "null".into(), "null".into()),
-                };
-                format!(
-                    "{{\"id\":{},\"state\":\"{state}\",\"pid\":{pid},\"healthy\":{healthy},\"last_used_secs_ago\":{used},\"cid\":{},\"api_port\":{},\"golden\":{},\"profile\":{}}}",
-                    json_string(&t.id),
-                    t.cid,
-                    t.api_port,
-                    json_string(&t.golden),
-                    t.profile.as_deref().map_or("null".to_owned(), json_string)
-                )
-            })
+            .map(|t| self.format_phone_json(t, now))
             .collect()
     }
 }

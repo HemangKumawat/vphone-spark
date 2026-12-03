@@ -9,12 +9,25 @@ fn screen_is_a_png_from_qmp_and_input_sends_qmp_events() {
         .client()
         .call("GET", "/phones/A/screen", "application/json", b"")
         .unwrap();
-    assert_eq!((code, png.as_slice()), (200, PNG));
+    assert_eq!(code, 200);
+    assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"), "host-encoded PNG");
+    // QMP must have been asked for PPM (never PNG under BQL).
+    let dump_cmd = env.phones[0]
+        .qmp
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|l| l.contains("screendump"))
+        .cloned()
+        .unwrap();
+    assert!(dump_cmd.contains("\"format\":\"ppm\""), "{dump_cmd}");
     let answer = env.raw(&format!(
         "GET /phones/A/screen HTTP/1.1\r\nAuthorization: Bearer {TOKEN}\r\n\r\n"
     ));
     assert!(
-        answer.contains("Content-Type: image/png") && answer.contains("X-Screen-Source: qmp"),
+        answer.contains("Content-Type: image/png")
+            && answer.contains("X-Screen-Source: qmp")
+            && answer.contains("X-Screen-Size: 4x2"),
         "{answer}"
     );
     // No QMP: the guest's own screenshot.
@@ -82,6 +95,60 @@ fn screen_is_a_png_from_qmp_and_input_sends_qmp_events() {
     assert_eq!(
         (code, body["enable"].as_str()),
         (503, Some("PUT /features/qmp_input"))
+    );
+}
+
+#[test]
+fn custom_gfx_res_is_reported_and_scales_input() {
+    let env = Env::new(&["A", "B"]);
+    // Raw PPM bypasses host-side PNG encoding; unknown formats return 400.
+    let (code, ppm) = env
+        .client()
+        .call(
+            "GET",
+            "/phones/A/screen?format=ppm",
+            "application/json",
+            b"",
+        )
+        .unwrap();
+    assert_eq!((code, ppm.as_slice()), (200, PPM));
+    assert_eq!(env.json("GET", "/phones/A/screen?format=bmp", "").0, 400);
+    fs::write(env.root.join("vms/phones/B/gfx-res"), "448x932\n").unwrap();
+    let (code, info) = env.json("GET", "/phones/B", "");
+    assert_eq!(code, 200, "{info}");
+    assert_eq!(info["screen_size"], "448x932");
+    assert_eq!(
+        env.json("GET", "/phones/A", "").1["screen_size"],
+        "1290x2796"
+    );
+    assert_eq!(env.json("GET", "/phones/missing", "").0, 404);
+    let (code, _) = env.json(
+        "POST",
+        "/phones/B/input",
+        r#"{"action":"tap","x":500,"y":100}"#,
+    );
+    assert_eq!(code, 400, "500 is past B's 448px width");
+    let (code, _) = env.json(
+        "POST",
+        "/phones/B/input",
+        r#"{"action":"tap","x":224,"y":466}"#,
+    );
+    assert_eq!(code, 200);
+    let sent: Value = env.phones[1]
+        .qmp
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|l| l.contains("input-send-event"))
+        .map(|l| serde_json::from_str(l).unwrap())
+        .unwrap();
+    assert_eq!(
+        sent["arguments"]["events"][0]["data"],
+        json!({"axis": "x", "value": 16384.0})
+    );
+    assert_eq!(
+        sent["arguments"]["events"][1]["data"],
+        json!({"axis": "y", "value": 16384.0})
     );
 }
 

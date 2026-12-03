@@ -56,13 +56,13 @@ fn tools() -> Value {
         ),
         tool(
             "screenshot",
-            "The phone's screen as a PNG (1290x2796 pixels).",
+            "The phone's screen as a PNG (dimensions follow the phone's gfx-res, default 1290x2796; see list_phones screen_size).",
             json!({ "phone": phone }),
             &["phone"]
         ),
         tool(
             "tap",
-            "Tap at screen pixel x,y (of the 1290x2796 screenshot).",
+            "Tap at screen pixel x,y (of the phone's screenshot / gfx-res).",
             json!({ "phone": phone, "x": num, "y": num }),
             &["phone", "x", "y"]
         ),

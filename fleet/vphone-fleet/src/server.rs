@@ -6,6 +6,7 @@ use std::env;
 use std::io::{Read, Write as _};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::Duration;
 
@@ -14,13 +15,38 @@ use vphone_api_proxy::{Head, Token, admit, log, read_head};
 
 use crate::api::{feature_off, lock, query_value, route, stop_one};
 use crate::config::{Config, Feature, Paths};
-use crate::fleet::Fleet;
+use crate::fleet::{Fleet, tick_step};
 use crate::{events, gateway, host, screen};
 
 /// The loop's period.
 const TICK: Duration = Duration::from_secs(1);
 /// The largest request body the control API reads.
 const BODY_MAX: usize = 64 * 1024;
+/// Upper bound on concurrent control API / gateway threads.
+const MAX_CONNS: usize = 512;
+
+struct ConnSlot(&'static AtomicUsize);
+
+impl ConnSlot {
+    fn try_acquire(counter: &'static AtomicUsize) -> Option<Self> {
+        let mut cur = counter.load(Ordering::Acquire);
+        loop {
+            if cur >= MAX_CONNS {
+                return None;
+            }
+            match counter.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return Some(Self(counter)),
+                Err(next) => cur = next,
+            }
+        }
+    }
+}
+
+impl Drop for ConnSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 fn reason(code: u16) -> &'static str {
     match code {
@@ -177,12 +203,22 @@ fn fast_cpus(paths: &Paths, setting: &str) -> Vec<usize> {
     })
 }
 
-/// Answers connections on `listener` for ever, one thread each.
+/// Answers connections on `listener` for ever, one thread each up to [`MAX_CONNS`].
 pub(crate) fn accept(listener: &TcpListener, fleet: &'static Mutex<Fleet>, token: &'static Token) {
+    let active: &'static AtomicUsize = Box::leak(Box::new(AtomicUsize::new(0)));
     for conn in listener.incoming() {
         match conn {
-            Ok(client) => {
-                if let Err(e) = thread::Builder::new().spawn(move || handle(client, fleet, token)) {
+            Ok(mut client) => {
+                let Some(slot) = ConnSlot::try_acquire(active) else {
+                    let _ = client.set_write_timeout(Some(Duration::from_secs(1)));
+                    refuse(&mut client, 503, "too many concurrent connections");
+                    log!("[fleet] connection refused: at {MAX_CONNS} concurrent connections");
+                    continue;
+                };
+                if let Err(e) = thread::Builder::new().spawn(move || {
+                    let _slot = slot;
+                    handle(client, fleet, token);
+                }) {
                     log!("[fleet] no thread for a connection: {e}");
                 }
             }
@@ -255,11 +291,8 @@ pub(crate) fn serve(paths: &Paths, config: Config, listen: &str) -> Result<(), S
 fn run_loop(fleet: &'static Mutex<Fleet>) {
     let watching: &'static Mutex<BTreeSet<String>> = Box::leak(Box::default());
     loop {
-        let due = {
-            let mut f = lock(fleet);
-            f.tick();
-            f.due_checks()
-        };
+        tick_step(fleet);
+        let due = lock(fleet).due_checks();
         let results: Vec<(String, bool)> = thread::scope(|s| {
             let checks: Vec<_> = due
                 .into_iter()

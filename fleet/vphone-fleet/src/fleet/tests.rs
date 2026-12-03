@@ -275,3 +275,106 @@ fn a_phone_started_elsewhere_is_adopted_not_launched_again() {
     drop(other);
     assert_eq!(tracked, pid, "the running phone is adopted, not restarted");
 }
+
+#[test]
+fn deep_park_enables_zswap_writeback_and_wake_resets_it() {
+    let (mut f, _dir) = fleet();
+    f.config.tunables.deep_park_secs = 3600;
+    f.config.tunables.reclaim_on_deep_park = "4G".to_owned();
+    at(0);
+    let a = phone(&mut f, "A");
+
+    at(300);
+    f.tick();
+    assert_eq!(power(&f, "A"), Power::Parked);
+    assert_eq!(eventually(&a.cgroup.join("memory.reclaim")), "3G");
+    assert_eq!(eventually(&a.cgroup.join("memory.zswap.writeback")), "0");
+
+    // Just before deep_park_secs: writeback stays off.
+    at(300 + 3599);
+    f.tick();
+    assert_eq!(
+        fs::read_to_string(a.cgroup.join("memory.zswap.writeback")).unwrap(),
+        "0"
+    );
+
+    // At deep_park_secs: writeback flips on and deeper reclaim fires once.
+    at(300 + 3600);
+    f.tick();
+    for _ in 0..100 {
+        if fs::read_to_string(a.cgroup.join("memory.reclaim"))
+            .ok()
+            .as_deref()
+            == Some("4G")
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        fs::read_to_string(a.cgroup.join("memory.zswap.writeback")).unwrap(),
+        "1"
+    );
+    assert_eq!(
+        fs::read_to_string(a.cgroup.join("memory.reclaim")).unwrap(),
+        "4G"
+    );
+
+    // Waking resets writeback back to 0 so the next short park stays in RAM zswap.
+    at(4000);
+    f.wake("A").unwrap();
+    assert_eq!(
+        fs::read_to_string(a.cgroup.join("memory.zswap.writeback")).unwrap(),
+        "0"
+    );
+}
+
+#[test]
+fn park_one_does_not_hold_fleet_lock_during_qmp() {
+    use std::io::Write as _;
+    use std::os::unix::net::UnixListener;
+
+    let (mut f, _dir) = fleet();
+    at(0);
+    let run = f.paths.run("A");
+    fs::create_dir_all(&run).unwrap();
+    fs::write(run.join("pid"), std::process::id().to_string()).unwrap();
+    let sock = run.join("qmp.sock");
+    let listener = UnixListener::bind(&sock).unwrap();
+    let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
+    let (in_qmp_tx, in_qmp_rx) = std::sync::mpsc::channel::<()>();
+    thread::spawn(move || {
+        let Ok((mut conn, _)) = listener.accept() else {
+            return;
+        };
+        let _ = conn.write_all(b"{\"QMP\": {\"version\": {}}}\n");
+        let mut buf = [0u8; 256];
+        let _ = std::io::Read::read(&mut conn, &mut buf); // qmp_capabilities
+        let _ = conn.write_all(b"{\"return\": {}}\n");
+        let _ = std::io::Read::read(&mut conn, &mut buf); // stop
+        let _ = in_qmp_tx.send(());
+        let _ = gate_rx.recv();
+        let _ = conn.write_all(b"{\"return\": {}}\n");
+    });
+    f.track(
+        "A",
+        i32::try_from(std::process::id()).unwrap(),
+        None,
+        10,
+        Power::Active,
+    );
+    let fleet = Arc::new(Mutex::new(f));
+    let f2 = Arc::clone(&fleet);
+    let parking = thread::spawn(move || park_one(&f2, "A"));
+    // Wait until QMP `stop` is blocked inside the slow socket.
+    in_qmp_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    // Fleet lock MUST be immediately acquirable while QMP is blocked!
+    let status = fleet
+        .try_lock()
+        .expect("fleet lock held during blocking QMP call")
+        .status("A");
+    assert!(status.is_some());
+    gate_tx.send(()).unwrap();
+    assert!(parking.join().unwrap().is_ok());
+    assert_eq!(power(&fleet.lock().unwrap(), "A"), Power::Parked);
+}

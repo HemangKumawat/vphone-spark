@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 use std::fs::File;
-use std::io::{Read, Write as _};
+use std::io::{BufRead as _, BufReader, Read, Write as _};
 use std::net::TcpStream;
 use std::os::unix::net::UnixStream;
 use std::sync::Mutex;
@@ -96,8 +96,9 @@ pub(crate) fn serve(
     Ok(())
 }
 
-/// Opens phone's `/v1/events` WebSocket; returns the stream past the 101 answer.
-fn connect(upstream: &Upstream) -> Result<UnixStream, String> {
+/// Opens phone's `/v1/events` WebSocket; returns a buffered reader (preserving any frame bytes
+/// that arrived in the same read as the 101 head) and a writer handle.
+fn connect(upstream: &Upstream) -> Result<(BufReader<UnixStream>, UnixStream), String> {
     let mut nonce = [0u8; 16];
     File::open("/dev/urandom")
         .and_then(|mut f| f.read_exact(&mut nonce))
@@ -110,35 +111,43 @@ fn connect(upstream: &Upstream) -> Result<UnixStream, String> {
     )
     .map_err(|e| e.to_string())?;
     s.set_read_timeout(Some(QUIET)).map_err(|e| e.to_string())?;
-    // Byte by byte so no frame after the head is read into a buffer and lost.
+    let writer = s.try_clone().map_err(|e| e.to_string())?;
+    let mut reader = BufReader::new(s);
     let mut head = Vec::new();
-    let mut byte = [0u8];
-    while !head.ends_with(b"\r\n\r\n") {
-        if head.len() > 16 * 1024 || s.read(&mut byte).map_err(|e| e.to_string())? == 0 {
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let n = reader
+            .read_until(b'\n', &mut line)
+            .map_err(|e| e.to_string())?;
+        if n == 0 || head.len().saturating_add(n) > 16 * 1024 {
             return Err(format!(
                 "no WebSocket answer: {:?}",
                 String::from_utf8_lossy(&head)
             ));
         }
-        head.push(byte[0]);
+        head.extend_from_slice(&line);
+        if line == b"\r\n" {
+            break;
+        }
     }
     if !head.starts_with(b"HTTP/1.1 101") {
         return Err(format!("refused: {:?}", String::from_utf8_lossy(&head)));
     }
-    Ok(s)
+    Ok((reader, writer))
 }
 
 /// One phone's `/v1/events` messages into the journal, tagged with its id, until the phone
 /// closes the stream or nobody listens.
 fn watch(id: &str, upstream: &Upstream, journal: &Journal) -> Result<(), String> {
-    let mut s = connect(upstream)?;
+    let (mut reader, mut writer) = connect(upstream)?;
     // shortcut: one mask per connection, not per frame; vphoned checks only that frames are masked.
     let mut mask = [0u8; 4];
     File::open("/dev/urandom")
         .and_then(|mut f| f.read_exact(&mut mask))
         .map_err(|e| e.to_string())?;
     loop {
-        match ws::read_message(&mut s) {
+        match ws::read_message(&mut reader) {
             Ok((ws::TEXT, payload)) => {
                 let text = String::from_utf8_lossy(&payload);
                 let mut msg = serde_json::from_str::<Value>(&text)
@@ -150,7 +159,7 @@ fn watch(id: &str, upstream: &Upstream, journal: &Journal) -> Result<(), String>
                 journal.publish(&msg.to_string());
             }
             Ok((ws::PING, payload)) => {
-                ws::write_frame(&mut s, ws::PONG, &payload, Some(mask))
+                ws::write_frame(&mut writer, ws::PONG, &payload, Some(mask))
                     .map_err(|e| e.to_string())?;
             }
             Ok((ws::CLOSE, _)) => return Ok(()),
@@ -163,7 +172,7 @@ fn watch(id: &str, upstream: &Upstream, journal: &Journal) -> Result<(), String>
             Err(e) => return Err(e.to_string()),
         }
         if !journal.listening() {
-            let _ = ws::write_frame(&mut s, ws::CLOSE, &[], Some(mask));
+            let _ = ws::write_frame(&mut writer, ws::CLOSE, &[], Some(mask));
             return Ok(());
         }
     }

@@ -15,15 +15,17 @@
 rotate_ecid = false
 
 [fleet]
-# fleet/vphone-fleet's parking loop (docs/DENSITY.md, "Parking and memory"). Untested on Spark.
+# fleet/vphone-fleet's parking loop (docs/DENSITY.md, "Parking and memory").
 idle_secs = 60          # no call for this long: the phone drops to normal CPU priority, all cores
 park_secs = 300         # no call for this long: the phone is paused (QMP stop) and uses no CPU
 max_awake = 8           # more running than this: the least recently used one is parked
-reclaim_on_park = "3G"  # written to a parked phone's memory.reclaim (feature memory_reclaim)
+reclaim_on_park = "3G"  # written to a parked phone's memory.reclaim (feature memory_reclaim; RAM zswap)
+deep_park_secs = 3600   # parked this long: allow zswap -> NVMe writeback and reclaim more (0 disables)
+reclaim_on_deep_park = "4G" # written to memory.reclaim once parked >= deep_park_secs
 fast_cpus = "auto"      # the cores an active phone gets: auto = tools/pin-threads.sh --fast-cpus, or a list "0-9"
 boot_secs = 300         # a starting phone's grace before failed health checks count
 unhealthy_secs = 120    # failed /v1/health this long: restart (feature auto_restart)
-wake_secs = 30          # how long a wake waits for /v1/health
+wake_secs = 60          # how long a wake waits for /v1/health (30 s was too short on DGX Spark)
 api_port_base = 8765    # the first host port a new phone's API (vphone-api-proxy) takes
 
 [features]

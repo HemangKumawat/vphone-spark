@@ -48,6 +48,7 @@ impl Drop for TempDir {
 }
 
 fn vsock_dir() -> TempDir {
+    use std::os::unix::fs::PermissionsExt;
     static N: AtomicU32 = AtomicU32::new(0);
     let dir = std::env::temp_dir().join(format!(
         "vphone-api-proxy-{}-{}",
@@ -56,6 +57,9 @@ fn vsock_dir() -> TempDir {
     ));
     fs::remove_dir_all(&dir).ok();
     fs::create_dir_all(&dir).unwrap();
+    // Ubuntu/Debian user-private-group umask (0002) leaves dirs 0775, which Upstream::connect
+    // rightly refuses as group-writable; match what tools/phone-up.sh creates.
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
     TempDir(dir)
 }
 

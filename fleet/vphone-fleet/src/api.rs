@@ -7,7 +7,7 @@ use serde_json::json;
 use vphone_api_proxy::json_string;
 
 use crate::config::{Feature, Paths, Switch};
-use crate::fleet::{Fleet, stop_phone};
+use crate::fleet::{Fleet, park_one, set_feature_live, stop_phone, wake_one};
 use crate::phone::CreateSpec;
 use crate::{diag, gateway, phone, screen};
 
@@ -233,15 +233,12 @@ fn phone_action(
     match action {
         "start" => outcome(lock(fleet).start(id)),
         "stop" => outcome(stop_one(fleet, id)),
-        "park" => outcome(lock(fleet).park(id)),
-        "wake" => {
-            let after = lock(fleet).wake(id);
-            match after {
-                Ok(Some(after)) => outcome(after.finish()),
-                Ok(None) => ok(&format!("phone {id} is awake")),
-                Err(e) => refuse(409, &e),
-            }
-        }
+        "park" => outcome(park_one(fleet, id)),
+        "wake" => match wake_one(fleet, id) {
+            Ok(Some(after)) => outcome(after.finish()),
+            Ok(None) => ok(&format!("phone {id} is awake")),
+            Err(e) => refuse(409, &e),
+        },
         "snapshots" => outcome(name().and_then(|n| phone::snapshot(paths, id, &n))),
         "restore" => outcome(name().and_then(|n| phone::restore(paths, id, &n))),
         "reset" => outcome(phone::reset(
@@ -266,13 +263,11 @@ fn put_feature(fleet: &Mutex<Fleet>, name: &str, body: &str) -> (u16, String) {
         "{\"on\":false}" => false,
         _ => return refuse(400, "body: {\"on\": true} or {\"on\": false}"),
     };
-    let mut fl = lock(fleet);
-    fl.set_feature(f, Switch::from(on));
+    let features = set_feature_live(fleet, f, Switch::from(on));
     (
         200,
         format!(
-            "{{\"feature\":\"{name}\",\"on\":{on},\"persisted\":false,\"note\":\"live until vphone-fleet restarts; set config/profiles.toml [features] to keep it\",\"features\":{}}}",
-            fl.config.features.json()
+            "{{\"feature\":\"{name}\",\"on\":{on},\"persisted\":false,\"note\":\"live until vphone-fleet restarts; set config/profiles.toml [features] to keep it\",\"features\":{features}}}"
         ),
     )
 }

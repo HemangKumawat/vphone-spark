@@ -6,6 +6,7 @@ use std::io::{self, Write as _};
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
@@ -13,6 +14,38 @@ use vphone_api_proxy::{Token, Upstream, log, serve};
 
 /// How long to wait after a failed accept before the next.
 const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
+/// Upper bound on concurrent forwarded connections per phone proxy.
+const MAX_CONNS: usize = 256;
+const BUSY_RESPONSE: &[u8] = b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: 44\r\nConnection: close\r\n\r\n{\"error\":\"too many concurrent connections\"}\n";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LogLevel {
+    Quiet,
+    Verbose,
+}
+
+struct ConnSlot<'a>(&'a AtomicUsize);
+
+impl<'a> ConnSlot<'a> {
+    fn try_acquire(counter: &'a AtomicUsize) -> Option<Self> {
+        let mut cur = counter.load(Ordering::Acquire);
+        loop {
+            if cur >= MAX_CONNS {
+                return None;
+            }
+            match counter.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return Some(Self(counter)),
+                Err(next) => cur = next,
+            }
+        }
+    }
+}
+
+impl Drop for ConnSlot<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 const USAGE: &str = "\
 usage: vphone-api-proxy --listen HOST:PORT --cid CID [--vsock-dir DIR] [--verbose] [--activity FILE]
@@ -49,7 +82,7 @@ fn run() -> Result<(), String> {
     let mut cid = None;
     let mut vsock_dir =
         env::var_os("VSOCK_DIR").map_or_else(|| PathBuf::from("/tmp/vphone-vsock"), PathBuf::from);
-    let mut verbose = false;
+    let mut log_level = LogLevel::Quiet;
     let mut activity: Option<File> = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -67,7 +100,7 @@ fn run() -> Result<(), String> {
                 );
             }
             "--vsock-dir" => vsock_dir = args.next().ok_or("--vsock-dir needs a directory")?.into(),
-            "-v" | "--verbose" => verbose = true,
+            "-v" | "--verbose" => log_level = LogLevel::Verbose,
             "--activity" => {
                 let path = args.next().ok_or("--activity needs a file")?;
                 let opened = File::options().create(true).append(true).open(&path);
@@ -114,9 +147,21 @@ fn run() -> Result<(), String> {
             "[api] warning: {addr} is not loopback: whoever reaches it with the token controls the phone as root"
         );
     }
+    accept_loop(&listener, &upstream, &token, activity.as_ref(), log_level);
+    Ok(())
+}
+
+fn accept_loop(
+    listener: &TcpListener,
+    upstream: &Upstream,
+    token: &Token,
+    activity: Option<&File>,
+    log_level: LogLevel,
+) {
+    let active = AtomicUsize::new(0);
     thread::scope(|scope| {
         for conn in listener.incoming() {
-            let client = match conn {
+            let mut client = match conn {
                 Ok(client) => client,
                 Err(e) => {
                     // Out of fds (EMFILE) fails at once on every call: pause rather than spin.
@@ -125,8 +170,14 @@ fn run() -> Result<(), String> {
                     continue;
                 }
             };
+            let Some(slot) = ConnSlot::try_acquire(&active) else {
+                let _ = client.set_write_timeout(Some(Duration::from_secs(1)));
+                let _ = client.write_all(BUSY_RESPONSE);
+                log!("[api] connection refused: at {MAX_CONNS} concurrent connections");
+                continue;
+            };
             // A failed touch costs only a later wake, never the connection.
-            if let Some(file) = &activity
+            if let Some(file) = activity
                 && let Err(e) = file.set_modified(SystemTime::now())
             {
                 log!("[api] activity: {e}");
@@ -134,11 +185,10 @@ fn run() -> Result<(), String> {
             let peer = client
                 .peer_addr()
                 .map_or_else(|_| "?".to_owned(), |a| a.to_string());
-            let (upstream, token) = (&upstream, &token);
-            // shortcut: no cap on connections; one listener serves one phone, on loopback by default.
             let spawned = thread::Builder::new().spawn_scoped(scope, move || {
+                let _slot = slot;
                 let line = serve(client, upstream, token);
-                if verbose {
+                if log_level == LogLevel::Verbose {
                     log!("[api] {peer} {line}");
                 }
             });
@@ -148,5 +198,4 @@ fn run() -> Result<(), String> {
             }
         }
     });
-    Ok(())
 }

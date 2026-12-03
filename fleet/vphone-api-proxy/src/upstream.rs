@@ -7,6 +7,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use crate::{HEAD_TIMEOUT, Refusal, VPHONED_PORT};
 
@@ -115,8 +116,16 @@ impl Upstream {
                 "vsock cid {cid} port {VPHONED_PORT}: {what}: {e} ({hint})"
             ))
         };
+        // Non-blocking connect bounded by HEAD_TIMEOUT so a wedged guest cannot hold a worker
+        // thread indefinitely.
         // SAFETY: socket(2) takes no pointers; a negative return is checked below.
-        let fd = unsafe { libc::socket(libc::AF_VSOCK, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+        let fd = unsafe {
+            libc::socket(
+                libc::AF_VSOCK,
+                libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
+                0,
+            )
+        };
         if fd < 0 {
             return Err(fail("socket", io::Error::last_os_error()));
         }
@@ -153,8 +162,72 @@ impl Upstream {
         // SAFETY: addr is a live sockaddr_vm and addr_len is its size.
         let r = unsafe { libc::connect(fd.as_raw_fd(), (&raw const addr).cast(), addr_len) };
         if r < 0 {
-            return Err(fail("connect", io::Error::last_os_error()));
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::EINPROGRESS) {
+                return Err(fail("connect", err));
+            }
+            wait_connect(&fd).map_err(|e| fail("connect", e))?;
+        }
+        // Restore blocking mode for normal stream reads/writes.
+        // SAFETY: fcntl(F_GETFL) takes no pointer arguments on a live fd.
+        let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
+        if flags < 0 {
+            return Err(fail("fcntl(F_GETFL)", io::Error::last_os_error()));
+        }
+        // SAFETY: fcntl(F_SETFL) sets status flags on a live fd.
+        if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags & !libc::O_NONBLOCK) } < 0 {
+            return Err(fail("fcntl(F_SETFL)", io::Error::last_os_error()));
         }
         Ok(UnixStream::from(fd))
+    }
+}
+
+/// Waits up to [`HEAD_TIMEOUT`] for an in-progress non-blocking `connect(2)` to finish and checks
+/// `SO_ERROR`.
+fn wait_connect(fd: &OwnedFd) -> io::Result<()> {
+    let deadline = Instant::now() + HEAD_TIMEOUT;
+    loop {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(io::Error::from_raw_os_error(libc::ETIMEDOUT));
+        }
+        let timeout_ms = libc::c_int::try_from(rem.as_millis()).unwrap_or(libc::c_int::MAX);
+        let mut pfd = libc::pollfd {
+            fd: fd.as_raw_fd(),
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+        // SAFETY: pfd is a valid 1-element pollfd array for the duration of poll(2).
+        let rc = unsafe { libc::poll(&raw mut pfd, 1, timeout_ms) };
+        if rc == 0 {
+            return Err(io::Error::from_raw_os_error(libc::ETIMEDOUT));
+        }
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        let mut so_err: libc::c_int = 0;
+        let mut len =
+            libc::socklen_t::try_from(mem::size_of::<libc::c_int>()).expect("4 fits in socklen_t");
+        // SAFETY: so_err is a valid c_int and len is its byte size.
+        let gr = unsafe {
+            libc::getsockopt(
+                fd.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_ERROR,
+                (&raw mut so_err).cast(),
+                &raw mut len,
+            )
+        };
+        if gr < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if so_err != 0 {
+            return Err(io::Error::from_raw_os_error(so_err));
+        }
+        return Ok(());
     }
 }

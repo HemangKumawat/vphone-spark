@@ -70,6 +70,10 @@ pub(crate) struct Tunables {
     pub(crate) max_awake: usize,
     /// Written to a parked phone's `memory.reclaim` (`memory_reclaim` on).
     pub(crate) reclaim_on_park: String,
+    /// Seconds parked before enabling `memory.zswap.writeback` and reclaiming more (`0` disables).
+    pub(crate) deep_park_secs: u64,
+    /// Written to `memory.reclaim` when a phone enters deep park (`memory_reclaim` on).
+    pub(crate) reclaim_on_deep_park: String,
     /// The cores an active phone gets: `auto` (`tools/pin-threads.sh --fast-cpus`) or a list.
     pub(crate) fast_cpus: String,
     /// Seconds a starting phone has before a failed health check counts.
@@ -89,11 +93,13 @@ impl Default for Tunables {
             park_secs: 300,
             max_awake: 8,
             reclaim_on_park: "3G".to_owned(),
+            deep_park_secs: 3600,
+            reclaim_on_deep_park: "4G".to_owned(),
             fast_cpus: "auto".to_owned(),
-            // A cold boot to unlock took 49-89 s on x86-64 (docs/DENSITY.md); the Spark is untested.
+            // Cold boot to unlock took 49-89 s on x86-64 and ~180 s on DGX Spark (PR #2).
             boot_secs: 300,
             unhealthy_secs: 120,
-            wake_secs: 30,
+            wake_secs: 60,
             // vphone-cli's documented --api-listen example port.
             api_port_base: 8765,
         }
@@ -307,6 +313,7 @@ impl Config {
             match k.as_str() {
                 "idle_secs" => t.idle_secs = secs()?,
                 "park_secs" => t.park_secs = secs()?,
+                "deep_park_secs" => t.deep_park_secs = secs()?,
                 "boot_secs" => t.boot_secs = secs()?,
                 "unhealthy_secs" => t.unhealthy_secs = secs()?,
                 "wake_secs" => t.wake_secs = secs()?,
@@ -318,12 +325,12 @@ impl Config {
                     t.api_port_base =
                         u16::try_from(secs()?).map_err(|e| format!("[fleet] {k}: {e}"))?;
                 }
-                "reclaim_on_park" | "fast_cpus" => {
+                "reclaim_on_park" | "reclaim_on_deep_park" | "fast_cpus" => {
                     let s = v.as_str().ok_or(format!("[fleet] {k} must be a string"))?;
-                    if k == "fast_cpus" {
-                        s.clone_into(&mut t.fast_cpus);
-                    } else {
-                        s.clone_into(&mut t.reclaim_on_park);
+                    match k.as_str() {
+                        "fast_cpus" => s.clone_into(&mut t.fast_cpus),
+                        "reclaim_on_deep_park" => s.clone_into(&mut t.reclaim_on_deep_park),
+                        _ => s.clone_into(&mut t.reclaim_on_park),
                     }
                 }
                 _ => return Err(format!("[fleet] {k}: unknown key")),

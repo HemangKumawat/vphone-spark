@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use vphone_api_proxy::{Head, Upstream, forward as copy_both_ways, log};
 
 use crate::api::lock;
-use crate::fleet::Fleet;
+use crate::fleet::{Fleet, wake_one};
 use crate::host;
 
 /// A refusal: an HTTP status and its message.
@@ -19,19 +19,15 @@ pub(crate) type Refused = (u16, String);
 /// Phone `id`'s vphoned, woken first if it is parked (QMP `cont`, then `/v1/health`); the call
 /// counts as a use, so the phone is not parked again until it has been quiet.
 pub(crate) fn wake_for_use(fleet: &Mutex<Fleet>, id: &str) -> Result<Upstream, Refused> {
-    let (upstream, after) = {
-        let mut f = lock(fleet);
-        let upstream = f.upstream_of(id).ok_or_else(|| {
-            (
-                409,
-                format!(
-                    "phone {id} is not running: POST /phones/{id}/start, then GET /phones/{id}/diag"
-                ),
-            )
-        })?;
-        (upstream, f.wake(id).map_err(|e| (502, e))?)
-    };
-    if let Some(after) = after {
+    let upstream = lock(fleet).upstream_of(id).ok_or_else(|| {
+        (
+            409,
+            format!(
+                "phone {id} is not running: POST /phones/{id}/start, then GET /phones/{id}/diag"
+            ),
+        )
+    })?;
+    if let Some(after) = wake_one(fleet, id).map_err(|e| (502, e))? {
         after.finish().map_err(|e| (504, e))?;
     }
     Ok(upstream)

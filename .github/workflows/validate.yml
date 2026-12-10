@@ -20,7 +20,7 @@ jobs:
     name: private Swiftly installation
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install the pinned, signed Swiftly binary
         shell: bash
         run: |
@@ -52,8 +52,8 @@ jobs:
     name: CFW connection construction
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - name: Install local transport test dependencies
         run: sudo apt-get update && sudo apt-get install -y libfuse3-dev openssh-client
       - name: Compile and check literal connection arguments
@@ -66,7 +66,7 @@ jobs:
     name: shellcheck + syntax
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: SSH ramdisk ECID and signed-artifact regressions
         run: |
           bash tests/test-sshramdisk-bootstrap.sh
@@ -111,7 +111,7 @@ jobs:
     name: compatibility data
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Validate pairings JSON
         run: python3 setup/lib/json_query.py validate
       - name: --list renders
@@ -121,7 +121,7 @@ jobs:
     name: window controls
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Exercise window controls with mocked RPC
         run: python3 -m unittest discover -s tools/window -p 'test_*.py' -v
 
@@ -140,7 +140,7 @@ jobs:
           - { image: 'ubuntu:26.04',     family: debian }
           - { image: 'archlinux:latest', family: arch }
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # One unknown name makes dnf/apt install nothing at all: resolve every name setup.sh asks
       # for, installing nothing (dnf --assumeno, apt-get --simulate, pacman -Sp).
       - name: every package setup.sh installs resolves
@@ -190,7 +190,7 @@ jobs:
       VSETUP_RELEASE: /tmp/vset-release
       VSETUP_DEVICES: /tmp/vset-devices
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Dry-run full pipeline for ${{ matrix.device }} ${{ matrix.ios }}
         run: |
           mkdir -p "$VSETUP_SRC" "$VSETUP_RELEASE" "$VSETUP_DEVICES"
@@ -219,7 +219,7 @@ jobs:
     runs-on: ubuntu-24.04-arm
     steps:
       # The whole repository, not fleet/ alone: the tests read config/profiles.toml.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
@@ -249,7 +249,7 @@ jobs:
     name: no Apple code or firmware in the repo
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Reject any committed Apple firmware, image or guest binary
         run: |
           set -e
@@ -292,7 +292,7 @@ jobs:
     runs-on: ubuntu-latest
     needs: [lint, data]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: First-boot QMP launcher regression (no VM)
         run: bash setup/test/first-boot-qmp.sh
       - name: Device-tree scale and first-boot restart regressions (mocked RPC)
@@ -320,7 +320,7 @@ jobs:
     name: report upstream pairing drift
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: sudo apt-get update && sudo apt-get install -y jq
       - name: Diff tested pairings vs upstream compatibility.md (report-only)
         continue-on-error: true

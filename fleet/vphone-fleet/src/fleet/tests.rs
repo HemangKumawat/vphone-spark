@@ -255,8 +255,8 @@ fn a_phone_started_elsewhere_is_adopted_not_launched_again() {
     dead.wait().unwrap();
     f.phones.get_mut("A").unwrap().pid = i32::try_from(dead.id()).unwrap();
     let other = Reaped(
-        Command::new("sh")
-            .args(["-c", "sleep 30; :", "phone-A"]) // `; :` keeps sh: dash execs a lone command
+        Command::new("python3")
+            .args(["-c", "import time; time.sleep(30)", "phone-A"])
             .spawn()
             .unwrap(),
     );

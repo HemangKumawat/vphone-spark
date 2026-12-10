@@ -1,5 +1,8 @@
 name: validate
 
+permissions:
+  contents: read
+
 on:
   push:
     paths: ['**.sh', 'setup/**', 'fleet/**', 'config/**', 'tools/**', 'linux-create/**', 'run-vphone.sh', '**.py', 'tools/window/**', 'tests/sshramdisk-bootstrap/**', '.github/workflows/validate.yml']

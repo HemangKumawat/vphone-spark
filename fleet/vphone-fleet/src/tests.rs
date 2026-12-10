@@ -64,6 +64,12 @@ impl AsRef<Path> for TempDir {
 
 impl Drop for TempDir {
     fn drop(&mut self) {
+        for _ in 0..50 {
+            if !self.0.exists() || fs::remove_dir_all(&self.0).is_ok() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
         let _ = fs::remove_dir_all(&self.0);
     }
 }
